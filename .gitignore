@@ -1,0 +1,8 @@
+# build output
+/prusa-wifi
+/prusa-wifi.exe
+/prusa-wifi-*
+*.exe~
+# test working folders
+testy/_rob/
+__pycache__/

@@ -1,0 +1,846 @@
+#!/usr/bin/env python3
+"""Test całości: prusa-wifi.exe + sym_drukarka.py (Windows, lokalnie).
+
+python test_calosc.py KATALOG_ROBOCZY [PRAWDZIWY.gcode]
+"""
+import json
+import os
+import shutil
+import socket
+import subprocess
+import sys
+import time
+import traceback
+import urllib.error
+import urllib.request
+import uuid
+
+TU = os.path.dirname(os.path.abspath(__file__))
+EXE = os.path.normpath(os.path.join(TU, '..', 'prusa-wifi.exe'))
+ROB = os.path.abspath(sys.argv[1] if len(sys.argv) > 1 else os.path.join(TU, '_rob'))
+PRAWDZIWY = sys.argv[2] if len(sys.argv) > 2 else None
+HTTP = 'http://127.0.0.1:18080'
+PORT_SYM, PORT_STER = 15555, 15556
+ODPYTANIA = {'M27', 'M105', 'M20', 'M20 L T', 'M115', 'M155 S2', 'M73'}
+
+wyniki = []
+procesy = {}
+
+
+# ---------------- narzędzia ----------------
+def zadanie(metoda, sciezka, dane=None, naglowki=None, czas=60):
+    req = urllib.request.Request(HTTP + sciezka, data=dane, method=metoda, headers=naglowki or {})
+    try:
+        with urllib.request.urlopen(req, timeout=czas) as r:
+            b = r.read()
+            return r.status, (json.loads(b) if b and b[:1] in b'{[' else b.decode('utf-8', 'replace'))
+    except urllib.error.HTTPError as e:
+        b = e.read()
+        try:
+            return e.code, json.loads(b)
+        except ValueError:
+            return e.code, b.decode('utf-8', 'replace')
+
+
+def pelny_stan():
+    return zadanie('GET', '/api/stan')[1]
+
+
+def stan():
+    return zadanie('GET', '/api/stan?konsola=0')[1]['stan']
+
+
+def akcja(**kw):
+    return zadanie('POST', '/api/akcja', json.dumps(kw).encode(), {'Content-Type': 'application/json'})
+
+
+def gcode(g):
+    return zadanie('POST', '/api/gcode', json.dumps({'gcode': g}).encode(), {'Content-Type': 'application/json'})
+
+
+def wgraj(nazwa, tresc, pola, sciezka='/api/files/local'):
+    """Formularz jak w PrusaSlicerze (OctoPrint): print, path, file."""
+    gr = '----PrusaSlicer' + uuid.uuid4().hex
+    cz = [f'--{gr}\r\nContent-Disposition: form-data; name="{k}"\r\n\r\n{v}\r\n'.encode() for k, v in pola.items()]
+    cz.append(f'--{gr}\r\nContent-Disposition: form-data; name="file"; filename="{nazwa}"\r\n'
+              f'Content-Type: application/octet-stream\r\n\r\n'.encode() + tresc + b'\r\n')
+    cz.append(f'--{gr}--\r\n'.encode())
+    return zadanie('POST', sciezka, b''.join(cz),
+                   {'Content-Type': f'multipart/form-data; boundary={gr}', 'X-Api-Key': '', 'User-Agent': 'PrusaSlicer/2.9.0'})
+
+
+def ster(polecenie, czas=10):
+    u = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    u.settimeout(czas)
+    u.sendto(polecenie.encode(), ('127.0.0.1', PORT_STER))
+    d, _ = u.recvfrom(1 << 20)
+    u.close()
+    return d.decode()
+
+
+def sym_stan():
+    return json.loads(ster('stan'))
+
+
+def sym_zrzut():
+    p = os.path.join(ROB, 'zrzut.json')
+    ster('zrzut ' + p)
+    with open(p, encoding='utf-8') as f:
+        return json.load(f)
+
+
+class Blad(Exception):
+    pass
+
+
+def zrzut_watkow(opis):
+    try:
+        k, v = zadanie('GET', '/api/watki', czas=5)
+        p = os.path.join(ROB, f'watki_{int(time.time())}.txt')
+        with open(p, 'w', encoding='utf-8') as f:
+            f.write(f'# {opis}\n# stan: {json.dumps(pelny_stan(), ensure_ascii=False)[:4000]}\n# sym: {ster("stan", 2)[:2000]}\n\n{v}')
+        print('     zrzut wątków:', p)
+    except Exception as e:  # noqa
+        print('     (zrzut wątków nie wyszedł: %s)' % e)
+
+
+def czekaj(f, czas, opis, co=0.2):
+    koniec = time.time() + czas
+    ost = None
+    while time.time() < koniec:
+        try:
+            ost = f()
+            if ost:
+                return ost
+        except (OSError, KeyError, TypeError, ValueError) as e:
+            ost = e
+        time.sleep(co)
+    zrzut_watkow(opis)
+    raise Blad(f'nie doczekano się: {opis} (ostatnio: {str(ost)[:300]})')
+
+
+def sprawdz(warunek, opis, szczegoly=''):
+    wyniki.append((bool(warunek), opis, '' if warunek else str(szczegoly)[:600]))
+    print(('  OK   ' if warunek else '  BŁĄD ') + opis + ('' if warunek else f'  → {str(szczegoly)[:600]}'), flush=True)
+    return bool(warunek)
+
+
+def linie_pliku(b):
+    out = []
+    for l in b.decode('utf-8', 'replace').split('\n'):
+        i = l.find(';')
+        if i >= 0:
+            l = l[:i]
+        l = l.strip()
+        if l:
+            out.append(l)
+    return out
+
+
+def wykonane_z_pliku(lista):
+    return [l for l in lista if l not in ODPYTANIA and not l.startswith('M110')]
+
+
+def porownaj(oczek, mamy, opis):
+    if oczek == mamy:
+        return sprawdz(True, opis)
+    for i, (a, b) in enumerate(zip(oczek, mamy)):
+        if a != b:
+            return sprawdz(False, opis, f'różnica w linii {i}: oczekiwano {a!r}, jest {b!r}; '
+                                        f'otoczenie {mamy[max(0, i - 3):i + 3]}')
+    return sprawdz(False, opis, f'długość: oczekiwano {len(oczek)}, jest {len(mamy)}')
+
+
+def syntetyczny(n, nazwa='kostka'):
+    l = [f'; generated by PrusaSlicer 2.9.0 on 2026-12-12 — {nazwa}', 'M73 P0 R10', 'M104 S215', 'M140 S60',
+         'M190 S60', 'M109 S215', 'G28 W ; home', 'G80', 'G1 Z0.2 F720']
+    for i in range(n):
+        if i % 500 == 0:
+            l.append(f'M73 P{i * 100 // n} R{10 - i * 10 // n}')
+        l.append(f'G1 X{(i * 7) % 200 + 1:.3f} Y{(i * 13) % 200 + 1:.3f} E{i * 0.01:.5f} ; ruch {i}')
+        if i % 97 == 0:
+            l.append(';TYPE:Perimeter')
+        if i % 211 == 0:
+            l.append('   ')
+    l += ['M73 P100 R0', 'M104 S0', 'M140 S0', 'M107', 'M84',
+          '; estimated printing time (normal mode) = 10m 0s', '; filament used [g] = 1.23',
+          '; filament_type = PLA', '; printer_model = MK3S']
+    return ('\r\n'.join(l) + '\r\n').encode()
+
+
+def bezczynna():
+    st = stan()
+    d = st.get('druk')
+    z = st.get('zapis')
+    return (st['polaczenie'] == 'gotowa' and not st['sd_drukuje'] and
+            (d is None or d['stan'] not in ('drukuje', 'pauza', 'anulowanie')) and
+            (z is None or z['stan'] != 'zapis'))
+
+
+def do_bezczynnosci():
+    """Po nieudanym teście: zatrzymaj, co się da, i poczekaj na spokojną drukarkę."""
+    try:
+        ster('wlacz') if not sym_stan()['wlaczona'] else None
+        for _ in range(3):
+            if bezczynna():
+                return
+            akcja(akcja='anuluj')
+            time.sleep(2)
+        czekaj(bezczynna, 30, 'bezczynna drukarka')
+    except Exception as e:  # noqa
+        print('  (sprzątanie nie wyszło: %s)' % e)
+
+
+# ---------------- procesy ----------------
+def start_sym(*arg):
+    log = open(os.path.join(ROB, 'sym.log'), 'a', encoding='utf-8')
+    procesy['sym'] = subprocess.Popen([sys.executable, os.path.join(TU, 'sym_drukarka.py'), '--port', str(PORT_SYM),
+                                       '--sterowanie', str(PORT_STER), *arg], stdout=log, stderr=subprocess.STDOUT)
+    czekaj(lambda: json.loads(ster('stan', 1)), 15, 'symulator', 0.3)
+
+
+def start_prog():
+    log = open(os.path.join(ROB, 'prusa-wifi.log'), 'a', encoding='utf-8')
+    procesy['prog'] = subprocess.Popen([EXE, '-port', f'tcp://127.0.0.1:{PORT_SYM}', '-katalog', os.path.join(ROB, 'dane'),
+                                        '-sluchaj', '127.0.0.1:18080', '-cisza', '3', '-konfig', os.path.join(ROB, 'konfig.json')],
+                                       stdout=log, stderr=subprocess.STDOUT)
+    czekaj(lambda: zadanie('GET', '/api/version')[0] == 200, 10, 'serwer WWW', 0.3)
+
+
+def stop(nazwa):
+    p = procesy.pop(nazwa, None)
+    if p:
+        p.kill()
+        p.wait()
+
+
+# ---------------- testy ----------------
+SYN = syntetyczny(3000)
+SYN_L = linie_pliku(SYN)
+MALY = syntetyczny(400, 'maly')
+MALY_L = linie_pliku(MALY)
+
+
+def t_wersja():
+    k, v = zadanie('GET', '/api/version')
+    sprawdz(k == 200 and 'api' in v and v['text'].startswith('OctoPrint'), 'GET /api/version jak OctoPrint (test w PrusaSlicerze)', v)
+    k, v = zadanie('GET', '/api/server')
+    sprawdz(k == 200, 'GET /api/server', v)
+    k, v = zadanie('GET', '/')
+    sprawdz(k == 200 and '<html' in v.lower(), 'strona główna', str(v)[:100])
+    st = stan()
+    sprawdz(st['polaczenie'] == 'rozlaczona' and st['obecna'], 'bez auto-łączenia: port nie jest otwierany sam', st['polaczenie'])
+    sprawdz(sym_stan()['stat']['polaczenia'] == 0, 'symulator: nikt się nie połączył (brak resetu drukarki)')
+
+
+def t_wgranie():
+    k, v = wgraj('kostka test.gcode', SYN, {'print': 'false', 'path': ''})
+    sprawdz(k == 201 and v.get('done') and v.get('cel') == 'router', 'PrusaSlicer „Wyślij”: plik zapisany w routerze (201)', v)
+    p = v['plik']
+    sprawdz(p['nazwa'] == 'kostka_test.gcode', 'nazwa oczyszczona (spacje → _)', p['nazwa'])
+    sprawdz(p['linie'] == len(SYN_L), f'liczba linii poleceń {len(SYN_L)}', p)
+    sprawdz(p.get('szac_czas') == '10m 0s' and p.get('filament_g') == '1.23' and p.get('typ') == 'PLA', 'metadane PrusaSlicera', p)
+    sprawdz(0 < p['gz'] < p['rozmiar'] / 3, f"kompresja w pamięci: {p['rozmiar']} → {p['gz']} B", p)
+    k, v = wgraj('binarny.bgcode', b'GCDE\x01\x00\x00\x00' + os.urandom(200), {'print': 'false', 'path': ''})
+    sprawdz(k == 409 and 'error' in v, 'binarny G-code odrzucony z komunikatem', (k, v))
+    wgraj('maly.gcode', MALY, {'print': 'false', 'path': ''})
+    nazwy = [x['nazwa'] for x in pelny_stan()['pliki']]
+    sprawdz('kostka_test.gcode' in nazwy and 'maly.gcode' in nazwy, 'lista plików w routerze', nazwy)
+
+
+def t_polacz():
+    k, v = akcja(akcja='polacz')
+    sprawdz(k == 200, 'akcja „Połącz”', v)
+    st = czekaj(lambda: (s := stan())['polaczenie'] == 'gotowa' and s, 15, 'drukarka gotowa')
+    sprawdz('Prusa-Firmware 3.14.1' in st['firmware'] and st['model'] == 'Prusa i3 MK3S', 'wersja firmware i model z M115', (st['firmware'], st['model']))
+    st = czekaj(lambda: (s := stan())['temp_czas'] > 0 and s['sd_karta'] and s, 10, 'temperatury i lista karty')
+    sprawdz(abs(st['temp']['dysza'] - 22) < 1 and abs(st['temp']['stol'] - 21) < 1, 'temperatury z autoraportu M155', st['temp'])
+    sprawdz(sym_stan()['stat']['resety'] == 1, 'otwarcie portu zresetowało drukarkę (jak prawdziwa, z DTR)')
+
+
+def druk_usb(nazwa, czas, oczek, opis, p_cs=None, p_ok=None):
+    if p_cs is not None:
+        ster(f'ustaw p_cs {p_cs}')
+    if p_ok is not None:
+        ster(f'ustaw p_ok {p_ok}')
+    ster('wyczysc')
+    t0 = time.time()
+    k, v = akcja(akcja='drukuj', plik=nazwa, cel='usb')
+    sprawdz(k == 200, f'start druku USB: {nazwa}', v)
+    job_ok = False
+    proc = []
+
+    def koniec():
+        nonlocal job_ok
+        st = stan()
+        d = st['druk']
+        if d and d['stan'] == 'drukuje':
+            proc.append(d['procent'])
+            if not job_ok:
+                j = zadanie('GET', '/api/job')[1]
+                job_ok = j['state'] == 'Printing' and j['job']['file']['name'] == nazwa
+        return d and d['plik'] == nazwa and d['stan'] not in ('drukuje', 'pauza', 'anulowanie') and d
+
+    d = czekaj(koniec, int(os.environ.get('CZAS_DRUKU', czas)), 'koniec druku USB', 0.5)
+    dt = time.time() - t0
+    ster('ustaw p_cs 0')
+    ster('ustaw p_ok 0')
+    sprawdz(d['stan'] == 'zakonczony' and d['procent'] == 100, f'druk USB zakończony ({dt:.1f} s, ponowień {d["ponowienia"]})', d)
+    sprawdz(job_ok, '/api/job w trakcie druku: Printing + nazwa pliku')
+    sprawdz(proc == sorted(proc) and len(set(proc)) > 2, 'postęp rośnie (z M73 w pliku)', proc[:20])
+    z = sym_zrzut()
+    porownaj(oczek, wykonane_z_pliku(z['wykonane']), opis)
+    return d, z
+
+
+def t_druk_usb():
+    d, z = druk_usb('kostka_test.gcode', 180, SYN_L, 'każda linia pliku wykonana dokładnie raz i po kolei (błędy sum + zgubione ok)',
+                    p_cs=0.03, p_ok=0.003)
+    st = z['stat']
+    sprawdz(st['bledy_cs'] > 20 and d['ponowienia'] >= st['bledy_cs'], f"błędy sum kontrolnych obsłużone: {st['bledy_cs']}", st)
+    print(f"     (zgubionych „ok”: {st['zgubione_ok']})")
+    sprawdz(not w_routerze('kostka_test.gcode'), 'po zakończonym wydruku plik usunięty z pamięci routera')
+
+
+def w_routerze(nazwa):
+    return nazwa in [x['nazwa'] for x in pelny_stan()['pliki']]
+
+
+def start_wolny(nazwa='kostka_test.gcode', ruch=0.004):
+    if not w_routerze(nazwa):
+        wgraj('kostka test.gcode', SYN, {'print': 'false', 'path': ''})
+    ster(f'ustaw czas_ruchu {ruch}')
+    ster('wyczysc')
+    k, v = akcja(akcja='drukuj', plik=nazwa, cel='usb')
+    if k != 200:
+        raise Blad(f'start druku: {v}')
+    czekaj(lambda: sym_stan()['wykonane'] > 40, 20, 'druk ruszył')
+
+
+def t_pauza_usb():
+    start_wolny()
+    k, v = akcja(akcja='drukuj', plik='maly.gcode')
+    sprawdz(k == 409, 'drugi druk w trakcie druku → 409', (k, v))
+    k, v = wgraj('inny.gcode', MALY, {'print': 'true', 'path': ''})
+    sprawdz(k == 409 and 'zapisany w routerze' in v.get('error', ''), '„Wyślij i drukuj” w trakcie druku → 409 z wyjaśnieniem', (k, v))
+    k, v = akcja(akcja='pauza')
+    sprawdz(k == 200, 'pauza z programu', v)
+    czekaj(lambda: sym_stan()['pauza'], 10, 'drukarka w pauzie (M601)')
+    sprawdz(stan()['druk']['stan'] == 'pauza', 'stan: pauza')
+    n1 = sym_stan()['wykonane']
+    time.sleep(2)
+    n2 = sym_stan()['wykonane']
+    sprawdz(n2 - n1 <= 2, 'w pauzie nie idą linie z pliku', (n1, n2))
+    k, v = akcja(akcja='wznow')
+    sprawdz(k == 200, 'wznowienie z programu', v)
+    czekaj(lambda: not sym_stan()['pauza'] and sym_stan()['wykonane'] > n2 + 20, 10, 'druk idzie dalej (M602)')
+    sprawdz(stan()['druk']['stan'] == 'drukuje', 'stan: drukuje')
+    # pauza z panelu drukarki (//action:pause)
+    ster('lcd_pauza')
+    czekaj(lambda: sym_stan()['pauza'] and stan()['druk']['stan'] == 'pauza', 10, 'pauza z panelu')
+    sprawdz(True, 'pauza z panelu drukarki (//action:pause → M601)')
+    ster('lcd_wznow')
+    czekaj(lambda: not sym_stan()['pauza'] and stan()['druk']['stan'] == 'drukuje', 10, 'wznowienie z panelu')
+    sprawdz(True, 'wznowienie z panelu drukarki (//action:resume → M602)')
+    k, v = akcja(akcja='anuluj')
+    sprawdz(k == 200, 'anulowanie z programu', v)
+    d = czekaj(lambda: (x := stan()['druk'])['stan'] not in ('drukuje', 'anulowanie') and x, 12, 'koniec po anulowaniu')
+    sprawdz(d['stan'] == 'anulowany', 'stan: anulowany (drukarka potwierdziła //action:cancel)', d)
+    sprawdz('M603' in sym_zrzut()['wykonane'], 'drukarka dostała M603')
+    sprawdz(w_routerze('kostka_test.gcode'), 'po anulowaniu plik zostaje w routerze (do ponowienia)')
+    ster('ustaw czas_ruchu 0')
+    ster('wyczysc')
+    k, v = gcode('m104 s200')
+    czekaj(lambda: 'M104 s200' in sym_zrzut()['wykonane'], 10, 'polecenie po anulowaniu')
+    sprawdz(k == 200, 'po anulowaniu drukarka przyjmuje polecenia (resynchronizacja M110)')
+    gcode('M104 S0')
+
+
+def t_stop_panel():
+    start_wolny()
+    ster('lcd_stop')
+    d = czekaj(lambda: (x := stan()['druk'])['stan'] not in ('drukuje', 'anulowanie') and x, 10, 'stop z panelu')
+    sprawdz(d['stan'] == 'anulowany' and 'panelu' in d['komunikat'], 'Stop na panelu drukarki → anulowany', d)
+    czekaj(bezczynna, 10, 'bezczynna')
+    ster('ustaw czas_ruchu 0')
+
+
+def t_restart():
+    start_wolny()
+    ster('restart')
+    d = czekaj(lambda: (x := stan()['druk'])['stan'] != 'drukuje' and x, 10, 'wykryty restart')
+    sprawdz(d['stan'] == 'blad' and 'zrestartowała' in d['komunikat'], 'restart drukarki w trakcie druku wykryty', d)
+    czekaj(lambda: stan()['polaczenie'] == 'gotowa', 15, 'ponowne połączenie')
+    sprawdz(True, 'po restarcie program sam łączy się ponownie')
+    ster('ustaw czas_ruchu 0')
+
+
+def t_wylaczenie():
+    start_wolny()
+    t0 = time.time()
+    ster('wylacz')
+    d = czekaj(lambda: (x := stan()['druk'])['stan'] != 'drukuje' and x, 25, 'wykryte wyłączenie', 0.5)
+    sprawdz(d['stan'] == 'blad' and 'odpowiadać' in d['komunikat'], f'wyłączenie drukarki wykryte po {time.time() - t0:.0f} s', d)
+    sprawdz(stan()['polaczenie'] == 'czeka', 'stan połączenia: czeka')
+    ster('wlacz')
+    czekaj(lambda: stan()['polaczenie'] == 'gotowa', 30, 'drukarka znów gotowa', 0.5)
+    sprawdz(True, 'po włączeniu drukarki program sam wraca do pracy')
+    ster('ustaw czas_ruchu 0')
+
+
+def czekaj_zapis(czas):
+    return czekaj(lambda: (z := stan()['zapis']) and z['stan'] != 'zapis' and z, czas, 'koniec zapisu na kartę', 0.5)
+
+
+def t_zapis_sd():
+    ster('ustaw p_cs 0.02')
+    ster('ustaw p_ok 0.002')
+    t0 = time.time()
+    k, v = wgraj('kostka test.gcode', SYN, {'print': 'false', 'path': ''}, '/api/files/sdcard')
+    sprawdz(k == 201 and v['cel'] == 'sd', 'wgranie na kartę (/api/files/sdcard) przyjęte', v)
+    z = czekaj_zapis(180)
+    ster('ustaw p_cs 0')
+    ster('ustaw p_ok 0')
+    sprawdz(z['stan'] == 'gotowe' and z['sd_nazwa'] == 'KOSTKA01.GCO', f"zapis na kartę gotowy w {time.time() - t0:.1f} s jako {z['sd_nazwa']}", z)
+    s = sym_zrzut()
+    porownaj(SYN_L, s['karta'].get('KOSTKA01.GCO', []), 'zawartość pliku na karcie = linie pliku (bez komentarzy)')
+    st = czekaj(lambda: (x := stan())['sd_pliki'] and x, 10, 'lista karty')
+    sprawdz(any(p['nazwa'] == 'KOSTKA01.GCO' and p.get('opis') == 'kostka_test.gcode' for p in st['sd_pliki']),
+            'lista karty zna oryginalną nazwę pliku', st['sd_pliki'])
+    sprawdz(not w_routerze('kostka_test.gcode'), 'po zapisie na kartę plik usunięty z pamięci routera')
+
+
+def czekaj_sd_koniec(czas):
+    return czekaj(lambda: (d := stan()['druk']) and d['zrodlo'] == 'sd' and d['stan'] not in ('drukuje', 'pauza', 'anulowanie') and d,
+                  czas, 'koniec druku z karty', 0.5)
+
+
+def t_druk_sd():
+    ster('ustaw sd_lps 300')
+    ster('wyczysc')
+    k, v = akcja(akcja='sd-drukuj', plik='KOSTKA01.GCO')
+    sprawdz(k == 200, 'druk z karty: start', v)
+    d = czekaj(lambda: (x := stan()['druk'])['zrodlo'] == 'sd' and x['procent'] > 5 and x, 15, 'postęp druku z karty')
+    sprawdz(d['stan'] == 'drukuje' and d['plik'] == 'kostka_test.gcode', 'druk z karty: postęp z M27, nazwa oryginalna', d)
+    k, v = akcja(akcja='pauza')
+    czekaj(lambda: sym_stan()['sd']['pauza'], 10, 'pauza karty')
+    time.sleep(3.5)
+    i1 = sym_stan()['sd']['i']
+    time.sleep(1.5)
+    sprawdz(stan()['druk']['stan'] == 'pauza' and sym_stan()['sd']['i'] == i1, 'pauza druku z karty (M601) trzyma się mimo odpytywania M27')
+    akcja(akcja='wznow')
+    czekaj(lambda: not sym_stan()['sd']['pauza'], 10, 'wznowienie karty')
+    sprawdz(stan()['druk']['stan'] == 'drukuje', 'wznowienie druku z karty (M602)')
+    d = czekaj_sd_koniec(60)
+    sprawdz(d['stan'] == 'zakonczony' and d['procent'] == 100, 'druk z karty zakończony', d)
+    porownaj(SYN_L, sym_zrzut()['sd_wykonane'], 'drukarka wykonała z karty cały plik')
+    # anulowanie
+    ster('wyczysc')
+    akcja(akcja='sd-drukuj', plik='KOSTKA01.GCO')
+    czekaj(lambda: stan()['druk']['zrodlo'] == 'sd' and stan()['druk']['procent'] > 3, 15, 'druk z karty ruszył')
+    k, v = akcja(akcja='anuluj')
+    d = czekaj_sd_koniec(15)
+    sprawdz(d['stan'] == 'anulowany' and sym_stan()['sd'] is None, 'anulowanie druku z karty (M603)', d)
+    czekaj(bezczynna, 10, 'bezczynna')
+
+
+def t_sd_z_panelu():
+    ster('sd_lcd_start KOSTKA01.GCO')
+    d = czekaj(lambda: (x := stan()['druk'])['zrodlo'] == 'sd' and x['stan'] == 'drukuje' and x, 15, 'wykrycie druku z panelu')
+    sprawdz(d['plik'] == 'kostka_test.gcode', 'druk uruchomiony na panelu drukarki wykryty (z nazwą)', d)
+    d = czekaj_sd_koniec(60)
+    sprawdz(d['stan'] == 'zakonczony', 'koniec druku z panelu wykryty', d)
+
+
+def t_drukuj_z_sd():
+    zadanie('POST', '/api/ustawienia', json.dumps({'drukuj_z': 'sd'}).encode(), {'Content-Type': 'application/json'})
+    sprawdz(stan()['drukuj_z'] == 'sd', 'ustawienie: „Wyślij i drukuj” = przez kartę')
+    ster('wyczysc')
+    k, v = wgraj('maly2.gcode', MALY, {'print': 'true', 'path': ''})
+    sprawdz(k == 201 and v['cel'] == 'sd-druk', 'PrusaSlicer „Wyślij i drukuj” → zapis na kartę + druk', v)
+    z = czekaj_zapis(60)
+    sprawdz(z['stan'] == 'gotowe' and z['sd_nazwa'] == 'MALY201.GCO', 'zapis gotowy', z)
+    d = czekaj_sd_koniec(60)
+    sprawdz(d['stan'] == 'zakonczony' and d['plik'] == 'maly2.gcode', 'po zapisie sam drukuje z karty', d)
+    porownaj(MALY_L, sym_zrzut()['sd_wykonane'], 'wykonany cały plik z karty')
+    # ponowny eksport z PrusaSlicera (inne komentarze, te same polecenia) → druk z karty bez kopiowania
+    start_zapisu = stan()['zapis']['start']
+    ster('wyczysc')
+    k, v = wgraj('maly2.gcode', b'; generated by PrusaSlicer 2.9.0 on 2026-12-13\n' + MALY, {'print': 'true', 'path': ''})
+    sprawdz(k == 201 and v['plik'].get('sd_nazwa') == 'MALY201.GCO', 'ponowne wysłanie: plik rozpoznany jako już skopiowany', v)
+    d = czekaj_sd_koniec(60)
+    sprawdz(stan()['zapis']['start'] == start_zapisu and d['stan'] == 'zakonczony', 'drugi raz drukuje z karty bez kopiowania', d)
+    porownaj(MALY_L, sym_zrzut()['sd_wykonane'], 'wykonany cały plik z karty (drugi raz)')
+    zadanie('POST', '/api/ustawienia', json.dumps({'drukuj_z': 'usb'}).encode(), {'Content-Type': 'application/json'})
+    # inny plik o tej samej krótkiej nazwie nie nadpisuje pierwszego
+    wgraj('maly2 (kopia).gcode', MALY + b'G1 X1\n', {'print': 'false', 'path': ''})
+    akcja(akcja='na-karte', plik='maly2_(kopia).gcode')
+    z = czekaj(lambda: (x := stan()['zapis']) and x['stan'] != 'zapis' and x['start'] != start_zapisu and x, 60, 'zapis kopii')
+    karta = sym_stan()['karta']
+    sprawdz(z['sd_nazwa'] not in ('MALY201.GCO', '') and z['sd_nazwa'] in karta and 'MALY201.GCO' in karta,
+            f"inny plik dostał własną nazwę ({z['sd_nazwa']}), stary plik nietknięty", (z, karta))
+    sprawdz(not w_routerze('maly2.gcode') and not w_routerze('maly2_(kopia).gcode'), 'pliki z karty nie zajmują pamięci routera',
+            [x['nazwa'] for x in pelny_stan()['pliki']])
+
+
+def t_przerwij_zapis():
+    ster('ustaw czas_zapisu 0.003')
+    wgraj('kostka test.gcode', b'; ponowny eksport\n' + SYN, {'print': 'false', 'path': ''})
+    k, v = akcja(akcja='na-karte', plik='kostka_test.gcode')
+    time.sleep(1)
+    sprawdz(k == 200 and 'już na karcie' in stan()['komunikat'] and stan()['zapis']['sd_nazwa'] != 'KOSTKA02.GCO',
+            'plik już skopiowany nie jest kopiowany drugi raz', stan()['komunikat'])
+    wgraj('kostka3.gcode', SYN + b'G1 X2\n', {'print': 'false', 'path': ''})
+    k, v = akcja(akcja='na-karte', plik='kostka3.gcode')
+    sprawdz(k == 200, 'zapis na kartę: start', v)
+    czekaj(lambda: (z := stan()['zapis']) and z['stan'] == 'zapis' and z['linie'] > 100, 15, 'zapis idzie')
+    k, v = gcode('G28')
+    sprawdz(k == 409, 'w trakcie zapisu polecenia ręczne odrzucone (409)', (k, v))
+    akcja(akcja='anuluj')
+    z = czekaj_zapis(15)
+    ster('ustaw czas_zapisu 0')
+    sprawdz(z['stan'] == 'przerwany', 'przerwanie zapisu', z)
+    czekaj(lambda: 'KOSTKA02.GCO' not in sym_stan()['karta'], 10, 'usunięcie')
+    karta = sym_stan()['karta']
+    sprawdz(karta.count('KOSTKA01.GCO') == 1 and len([x for x in karta if x.startswith('KOSTKA')]) == 1,
+            'częściowy plik usunięty z karty (M30), stary został', karta)
+    sprawdz(w_routerze('kostka3.gcode') and not w_routerze('kostka_test.gcode'),
+            'przerwany zapis: plik zostaje w routerze; plik już będący na karcie usunięty z routera')
+
+
+def t_brak_karty():
+    ster('ustaw bez_karty 1')
+    akcja(akcja='na-karte', plik='maly.gcode')
+    z = czekaj_zapis(15)
+    ster('ustaw bez_karty 0')
+    sprawdz(z['stan'] == 'blad' and 'karta' in z['komunikat'].lower(), 'brak karty: czytelny błąd', z)
+    czekaj(bezczynna, 10, 'bezczynna')
+
+
+def t_sd_usun():
+    k, v = akcja(akcja='sd-usun', plik='MALY201.GCO')
+    sprawdz(k == 200, 'usuwanie z karty', v)
+    czekaj(lambda: 'MALY201.GCO' not in sym_stan()['karta'] and all(p['nazwa'] != 'MALY201.GCO' for p in stan()['sd_pliki']), 10, 'usunięcie')
+    sprawdz(True, 'plik zniknął z karty i z listy')
+    k, v = akcja(akcja='sd-drukuj', plik="X'.GCO")
+    sprawdz(k in (200, 400), 'dziwna nazwa nie wywraca programu', (k, v))
+    czekaj(bezczynna, 20, 'bezczynna')
+
+
+def t_karta_daty():
+    # plik wgrany na kartę komputerem: data z karty (M20 T) i długa nazwa (M20 L)
+    ster('karta_pc PCPLIK~1.GCO 40 Uchwyt kamery z komputera v2.gcode')
+    k, v = akcja(akcja='sd-lista')
+    sprawdz(k == 200, 'odświeżenie listy karty', v)
+    pc = czekaj(lambda: next((p for p in stan()['sd_pliki'] or [] if p['nazwa'] == 'PCPLIK~1.GCO'), None), 10, 'plik z komputera na liście')
+    sprawdz(pc.get('dluga') == 'Uchwyt kamery z komputera v2.gcode', 'długa nazwa z karty (M20 L)', pc)
+    dzis = time.strftime('%Y-%m-%d')
+    sprawdz(str(pc.get('data_fat', '')).startswith(dzis), 'data pliku z karty (M20 T)', pc)
+    sprawdz(not pc.get('kiedy') and not pc.get('opis'), 'plik spoza programu nie ma daty ani opisu z indeksu', pc)
+    # pliki skopiowane przez program: data z indeksu, bez daty FAT (drukarka nie ma zegara) i bez „długiej” = 8.3
+    nasze = [p for p in stan()['sd_pliki'] if p.get('opis')]
+    sprawdz(len(nasze) > 0 and all(p.get('kiedy', 0) > time.time() - 3600 for p in nasze), 'pliki z programu mają datę wgrania', nasze)
+    sprawdz(all(not p.get('data_fat') and not p.get('dluga') for p in nasze), 'pliki z programu bez daty FAT 1.01.2000 i bez powtórzonej nazwy', nasze)
+    idx = os.path.join(ROB, 'karta-trwala.idx')
+    sprawdz(os.path.exists(idx) and len(json.load(open(idx, encoding='utf-8'))) >= len(nasze), 'indeks karty w pliku z ustawień (plik_karty)', idx)
+    # historia temperatur do wykresów
+    k, h = zadanie('GET', '/api/historia')
+    pr = h.get('probki', []) if isinstance(h, dict) else []
+    sprawdz(k == 200 and len(pr) >= 3 and all(len(x) == 5 for x in pr), 'historia temperatur', (k, str(h)[:200]))
+    sprawdz(all(b[0] - a[0] >= 5 for a, b in zip(pr, pr[1:])), 'próbki co najmniej co 5 s', pr[:5])
+    k, h2 = zadanie('GET', f'/api/historia?od={pr[-1][0] if pr else 0}')
+    sprawdz(k == 200 and len(h2.get('probki', [1])) <= 1, 'historia od ostatniej próbki: nic albo jedna nowa', h2)
+    k, v = akcja(akcja='sd-usun', plik='PCPLIK~1.GCO')
+    czekaj(bezczynna, 20, 'bezczynna')
+
+
+# ---------------- zapis na kartę przez model UART drukarki (1.2: szybki zapis) ----------------
+U_WOLNY = syntetyczny(2000, 'uart wolny')     # różne liczby linii: inaczej program uzna plik za już skopiowany
+U_SZYBKI = syntetyczny(2001, 'uart szybki')
+U_FRAG = syntetyczny(1200, 'uart fragment')
+U_WTR = syntetyczny(1201, 'uart wtracenie')
+U_SZUM = [syntetyczny(2500 + i, 'uart szum') for i in range(3)]
+U_STOP = syntetyczny(800, 'uart przestoj')
+UART_STAT = ('full_rx', 'zgubione_rx', 'bledy_linii', 'bez_numeru_w_zapisie')
+
+
+def ustawienia(**kw):
+    return zadanie('POST', '/api/ustawienia', json.dumps(kw).encode(), {'Content-Type': 'application/json'})
+
+
+def uart(wl):
+    czekaj(bezczynna, 30, 'bezczynna przed zmianą trybu symulatora')
+    ster(f'ustaw uart {1 if wl else 0}')
+    ster('ustaw p_bajt 0')
+    ster('zeruj_uart')
+    time.sleep(1)
+    gcode('M105')   # pierwsza linia w nowym trybie (ewentualne ponowienie załatwia program)
+    czekaj(bezczynna, 15, 'bezczynna po zmianie trybu symulatora')
+
+
+def zapis_ostateczny(czas):
+    """Koniec zapisu łącznie z ewentualną powtórką (stan nie „zapis” i nic nie czeka przez 1,5 s)."""
+    t_ok = [None]
+
+    def f():
+        st = stan()
+        z = st['zapis']
+        if z and z['stan'] != 'zapis' and not st['oczekuje']:
+            if t_ok[0] is None:
+                t_ok[0] = time.time()
+            return time.time() - t_ok[0] > 1.5 and z
+        t_ok[0] = None
+        return False
+    return czekaj(f, czas, 'koniec zapisu na kartę (z powtórką)', 0.25)
+
+
+def kopiuj_uart(nazwa, dane, czas=180):
+    ster('zeruj_uart')
+    t0 = time.time()
+    k, v = wgraj(nazwa, dane, {'print': 'false', 'path': ''}, '/api/files/sdcard')
+    if k != 201:
+        raise Blad(f'wgranie {nazwa}: {k} {v}')
+    z = zapis_ostateczny(czas)
+    return z, time.time() - t0 - 1.5, sym_stan()['stat']
+
+
+def konsola_po(znacznik):
+    """Konsola od pierwszej linii ze znacznikiem (konsola ma limit linii, więc nie liczyć po numerach)."""
+    k = pelny_stan()['konsola']
+    for i, l in enumerate(k):
+        if znacznik in l:
+            return k[i:]
+    return []
+
+
+def t_uart_szybki():
+    uart(True)
+    k, v = ustawienia(szybki_zapis=False)
+    sprawdz(k == 200 and stan()['szybki_zapis'] is False, 'ustawienie: zapis na kartę po jednej linii', (k, v, stan().get('szybki_zapis')))
+    z, tw, st = kopiuj_uart('uart wolny.gcode', U_WOLNY)
+    sprawdz(z['stan'] == 'gotowe' and 'po jednej linii' in z['komunikat'] and 'długość sprawdzona' in z['komunikat'],
+            f'UART, po jednej linii: gotowe w {tw:.1f} s', z)
+    porownaj(linie_pliku(U_WOLNY), sym_zrzut()['karta'].get(z['sd_nazwa'], []), 'UART, po jednej linii: plik na karcie = plik')
+    k, v = ustawienia(szybki_zapis=True)
+    sprawdz(k == 200 and stan()['szybki_zapis'] is True, 'ustawienie: szybki zapis na kartę')
+    z, ts, st = kopiuj_uart('uart szybki.gcode', U_SZYBKI)
+    sprawdz(z['stan'] == 'gotowe' and 'szybki zapis; długość sprawdzona' in z['komunikat'],
+            f'UART, szybko: gotowe w {ts:.1f} s ({tw / max(ts, 0.1):.2f}× szybciej)', z)
+    porownaj(linie_pliku(U_SZYBKI), sym_zrzut()['karta'].get(z['sd_nazwa'], []), 'UART, szybko: plik na karcie = plik')
+    sprawdz(tw / max(ts, 0.1) > 1.3, 'szybki zapis wyraźnie szybszy niż po jednej linii', (tw, ts))
+    sprawdz(all(st[x] == 0 for x in UART_STAT) and st['max_ring'] <= 120,
+            f"bufor drukarki nigdy pełny (max {st['max_ring']} B z 127), bez błędów i bez linii bez numeru", st)
+    kon = konsola_po('Zapis na kartę (szybko): uart_szybki.gcode')
+    sprawdz(kon and not any('Brak' in l or 'ponawiam' in l for l in kon), 'koniec zapisu bez czekania na „ok” po M29',
+            [l for l in kon if 'Brak' in l or 'ponaw' in l] or kon[-3:])
+
+
+def t_uart_fragment():
+    ster('fragment 400')   # w 400. linii „*” → koniec linii, reszta (suma i końcowa „*”) dojdzie po wyczyszczeniu bufora
+    z, t, st = kopiuj_uart('uart fragment.gcode', U_FRAG)
+    kon = konsola_po('Zapis na kartę (szybko): uart_fragment.gcode')
+    sprawdz(st['bledy_linii'] >= 2 and st['bez_numeru_w_zapisie'] == 0,
+            'resztka linii po błędzie odrzucona przez drukarkę (końcowa „*”), nic bez numeru w pliku', st)
+    sprawdz(any('Błąd transmisji przy linii' in l for l in kon) and not any('różni się' in l for l in kon),
+            'błąd transmisji obsłużony bez kopiowania od nowa', [l for l in kon if l.startswith('!')][-6:])
+    sprawdz(z['stan'] == 'gotowe' and 'szybki zapis' in z['komunikat'] and 'druga próba' not in z['komunikat'] and z['szybki'],
+            f'po błędzie dalej szybko: gotowe w {t:.1f} s', z)
+    porownaj(linie_pliku(U_FRAG), sym_zrzut()['karta'].get(z['sd_nazwa'], []), 'plik na karcie = plik')
+
+
+def t_uart_wtracenie():
+    # gdyby mimo wszystko do pliku weszła linia bez numeru: długość się nie zgodzi → usunięcie i kopia po jednej linii
+    ster('wtracenie 300 45')
+    z, t, st = kopiuj_uart('uart wtracenie.gcode', U_WTR)
+    kon = konsola_po('Zapis na kartę (szybko): uart_wtracenie.gcode')
+    sprawdz(st['bez_numeru_w_zapisie'] >= 1, 'linia bez numeru trafiła do pliku na karcie', st)
+    sprawdz(any('różni się od wysłanego' in l for l in kon), 'program wykrył inny plik na karcie po długości',
+            [l for l in kon if l.startswith('!') or 'kart' in l][-8:])
+    sprawdz(z['stan'] == 'gotowe' and 'druga próba' in z['komunikat'], f'druga próba po jednej linii: gotowe ({t:.1f} s)', z)
+    porownaj(linie_pliku(U_WTR), sym_zrzut()['karta'].get(z['sd_nazwa'], []), 'plik na karcie po powtórce = plik')
+    karta = sym_stan()['karta']
+    sprawdz(len([x for x in karta if x.startswith('UARTWT')]) == 1, 'na karcie jeden plik (uszkodzony usunięty)', karta)
+
+
+def t_uart_zaklocenia():
+    wyn = []
+    for i in range(3):
+        ster('ustaw p_bajt 0.0003')
+        z, t, st = kopiuj_uart(f'uart szum{i}.gcode', U_SZUM[i], 300)
+        ster('ustaw p_bajt 0')
+        karta = sym_zrzut()['karta']
+        if z['stan'] == 'gotowe':
+            dobry = karta.get(z['sd_nazwa']) == linie_pliku(U_SZUM[i])
+            wyn.append(dobry)
+            sprawdz(dobry, f"zakłócenia ({st['bledy_uart']} bajtów, bez numeru w pliku {st['bez_numeru_w_zapisie']}): "
+                           f"gotowe w {t:.1f} s i plik dokładnie taki sam — {z['komunikat']}", z['komunikat'])
+        else:
+            czysto = z['sd_nazwa'] not in karta and w_routerze(f'uart_szum{i}.gcode')
+            wyn.append(czysto)
+            sprawdz(czysto, f"zakłócenia ({st['bledy_uart']} bajtów): czytelny błąd, plik usunięty z karty, został w routerze", z)
+        for n in list(karta):
+            if n.startswith('UARTSZ'):
+                akcja(akcja='sd-usun', plik=n)
+        czekaj(bezczynna, 20, 'bezczynna')
+    sprawdz(all(wyn), 'przy zakłóceniach nigdy „gotowe” z innym plikiem niż wysłany', wyn)
+
+
+def t_uart_przestoj():
+    ster('ustaw p_przestoj 0.01')
+    ster('ustaw czas_przestoju 0.3')
+    ster('przestoj 1.5')
+    z, t, st = kopiuj_uart('uart przestoj.gcode', U_STOP)
+    ster('ustaw p_przestoj 0')
+    sprawdz(st['przestoje'] >= 2, f"przestoje karty w trakcie zapisu: {st['przestoje']}", st)
+    sprawdz(z['stan'] == 'gotowe' and all(st[x] == 0 for x in UART_STAT) and st['max_ring'] <= 120,
+            f"przestoje karty: bufor bez przepełnienia (max {st['max_ring']} B), gotowe w {t:.1f} s", (z, st))
+    porownaj(linie_pliku(U_STOP), sym_zrzut()['karta'].get(z['sd_nazwa'], []), 'przestoje karty: plik na karcie = plik')
+
+
+def t_sd_usun_w_druku():
+    ster('ustaw sd_lps 50')
+    karta = sym_stan()['karta']
+    plik = next(n for n in karta if n.startswith('UARTSZ') or n.startswith('UARTWO'))
+    inny = next(n for n in karta if n != plik)
+    akcja(akcja='sd-drukuj', plik=plik)
+    czekaj(lambda: (d := stan()['druk']) and d['zrodlo'] == 'sd' and d['stan'] == 'drukuje' and sym_stan()['sd'], 15, 'druk z karty')
+    k, v = akcja(akcja='sd-usun', plik=inny)
+    time.sleep(1.5)
+    sprawdz(k == 409 and 'druk z karty' in str(v) and inny in sym_stan()['karta'] and sym_stan()['sd'],
+            'w trakcie druku z karty usuwanie odrzucone (M30 przerwałoby druk)', (k, v))
+    akcja(akcja='anuluj')
+    czekaj_sd_koniec(20)
+    ster('ustaw sd_lps 2000')
+    uart(False)
+
+
+def t_uart_diag():
+    """Diagnostyka (DIAG=1): silne zakłócenia, porównanie każdego pliku z karty (także usuniętych) z wysłanym."""
+    import difflib
+    uart(True)
+    for i in range(int(os.environ.get('DIAG_N', '4'))):
+        dane = syntetyczny(1500 + i, 'uart diag')
+        oczek = linie_pliku(dane)
+        ster(f"ustaw p_bajt {os.environ.get('DIAG_P', '0.001')}")
+        z, t, st = kopiuj_uart(f'uart diag{i}.gcode', dane, 300)
+        ster('ustaw p_bajt 0')
+        zr = sym_zrzut()
+        print(f"  próba {i}: {z['stan']} — {z['komunikat']}  (uart {st['bledy_uart']}, bez numeru {st['bez_numeru_w_zapisie']})")
+        pliki = {k: v for k, v in zr['usuniete'].items() if k.startswith('UARTDI')}
+        if z['sd_nazwa'] in zr['karta']:
+            pliki['NA KARCIE ' + z['sd_nazwa']] = zr['karta'][z['sd_nazwa']]
+        for k, v in pliki.items():
+            if v == oczek:
+                print(f'    {k}: zgodny')
+                continue
+            print(f'    {k}: RÓŻNY ({len(v)} linii zamiast {len(oczek)})')
+            for d in list(difflib.unified_diff(oczek, v, lineterm='', n=2))[2:40]:
+                print('      ' + d)
+        for n in list(zr['karta']):
+            if n.startswith('UARTDI'):
+                akcja(akcja='sd-usun', plik=n)
+        ster('wyczysc_usuniete')
+        czekaj(bezczynna, 20, 'bezczynna')
+    uart(False)
+
+
+def t_konsola():
+    p = pelny_stan()
+    sprawdz(len(p['konsola']) > 10 and any('> M' in l for l in p['konsola']), 'konsola ma ruch', p['konsola'][-5:])
+    sprawdz('wolny_ram' in p['pamiec'] and p['pamiec']['pliki_gz'] > 0, 'dane o pamięci', p['pamiec'])
+
+
+def t_bez_resetu():
+    r0 = sym_stan()['stat']['resety']
+    k, v = akcja(akcja='reset-wylacz')
+    sprawdz(k == 200, 'wyłączenie resetu przy połączeniu (;C32u2_RMD)', v)
+    czekaj(lambda: sym_stan()['reset_wylaczony'], 5, 'RMD w symulatorze')
+    with open(os.path.join(ROB, 'konfig.json'), encoding='utf-8') as f:
+        sprawdz(json.load(f)['auto_laczenie'], 'auto-łączenie zapisane w ustawieniach')
+    stop('prog')
+    start_prog()
+    t0 = time.time()
+    czekaj(lambda: stan()['polaczenie'] == 'gotowa', 15, 'samo połączenie po restarcie programu')
+    sprawdz(sym_stan()['stat']['resety'] == r0, f'restart programu: połączył się sam ({time.time() - t0:.1f} s) bez resetu drukarki')
+    # druk z karty trwa, a router (program) znika i wraca
+    ster('ustaw sd_lps 200')
+    akcja(akcja='sd-drukuj', plik='KOSTKA01.GCO')
+    czekaj(lambda: stan()['druk']['procent'] > 3, 15, 'druk z karty')
+    stop('prog')
+    i1 = sym_stan()['sd']['i']
+    time.sleep(3)
+    sprawdz(sym_stan()['sd'] and sym_stan()['sd']['i'] > i1, 'program wyłączony (zanik prądu routera) — drukarka drukuje z karty dalej')
+    start_prog()
+    d = czekaj(lambda: (x := stan()['druk']) and x['zrodlo'] == 'sd' and x['stan'] == 'drukuje' and x, 20, 'program znów widzi druk')
+    sprawdz(sym_stan()['stat']['resety'] == r0, 'po powrocie programu druk z karty znów widoczny, bez resetu drukarki', d)
+    czekaj_sd_koniec(60)
+    akcja(akcja='reset-wlacz')
+    czekaj(lambda: not sym_stan()['reset_wylaczony'], 5, 'RME')
+    sprawdz(True, 'przywrócenie resetu (;C32u2_RME)')
+
+
+def t_prawdziwy():
+    with open(PRAWDZIWY, 'rb') as f:
+        dane = f.read()
+    oczek = linie_pliku(dane)
+    nazwa = os.path.basename(PRAWDZIWY)
+    t0 = time.time()
+    ster('wyczysc')
+    ster('ustaw p_cs 0.005')
+    k, v = wgraj(nazwa, dane, {'print': 'true', 'path': ''})
+    tw = time.time() - t0
+    sprawdz(k == 201 and v['cel'] == 'usb', f'prawdziwy plik PrusaSlicera ({len(dane) / 1e6:.1f} MB) „Wyślij i drukuj” w {tw:.1f} s', v)
+    p = v['plik']
+    print(f"     meta: linie {p['linie']}, gz {p['gz'] / 1e6:.2f} MB, bez komentarzy {p['bajty_bez_kom'] / 1e6:.2f} MB, "
+          f"czas {p.get('szac_czas')}, filament {p.get('filament_g')} g, {p.get('typ')}, {p.get('model')}")
+    sprawdz(p['linie'] == len(oczek) and p.get('szac_czas') and p.get('model') == 'MK3S', 'metadane prawdziwego pliku', p)
+    d = czekaj(lambda: (x := stan()['druk']) and x['plik'] == p['nazwa'] and x['stan'] not in ('drukuje', 'pauza', 'anulowanie') and x,
+               900, 'koniec druku prawdziwego pliku', 1)
+    dt = time.time() - t0
+    ster('ustaw p_cs 0')
+    sprawdz(d['stan'] == 'zakonczony', f'prawdziwy plik wydrukowany przez USB ({dt:.0f} s, {len(oczek) / dt:.0f} linii/s, ponowień {d["ponowienia"]})', d)
+    porownaj(oczek, wykonane_z_pliku(sym_zrzut()['wykonane']), 'prawdziwy plik: każda linia dokładnie raz, po kolei')
+    sprawdz(not w_routerze(p['nazwa']), 'prawdziwy plik usunięty z routera po wydruku')
+
+
+def main():
+    if os.path.isdir(ROB):
+        shutil.rmtree(ROB)
+    os.makedirs(os.path.join(ROB, 'dane'))
+    with open(os.path.join(ROB, 'konfig.json'), 'w', encoding='utf-8') as f:
+        json.dump({'plik_karty': os.path.join(ROB, 'karta-trwala.idx')}, f)
+    testy = [t_wersja, t_wgranie, t_polacz, t_druk_usb, t_pauza_usb, t_stop_panel, t_restart, t_wylaczenie,
+             t_zapis_sd, t_druk_sd, t_sd_z_panelu, t_drukuj_z_sd, t_przerwij_zapis, t_brak_karty, t_sd_usun,
+             t_karta_daty, t_uart_szybki, t_uart_fragment, t_uart_wtracenie, t_uart_zaklocenia, t_uart_przestoj, t_sd_usun_w_druku,
+             t_konsola, t_bez_resetu]
+    if PRAWDZIWY:
+        testy.append(t_prawdziwy)
+    if os.environ.get('DIAG'):
+        testy.append(t_uart_diag)
+    wybrane = os.environ.get('TESTY')
+    if wybrane:
+        testy = [t for t in testy if t.__name__ in wybrane.split(',') or t.__name__ in ('t_wersja', 't_wgranie', 't_polacz')]
+    try:
+        start_sym('--czas-g28', '0.5')
+        start_prog()
+        for t in testy:
+            print(f'\n== {t.__name__} ==', flush=True)
+            t0 = time.time()
+            try:
+                t()
+            except Exception as e:  # noqa
+                sprawdz(False, f'{t.__name__}: wyjątek', f'{e}\n{traceback.format_exc(limit=3)}')
+                do_bezczynnosci()
+            print(f'   ({time.time() - t0:.1f} s)')
+    finally:
+        stop('prog')
+        stop('sym')
+    zle = [w for w in wyniki if not w[0]]
+    print(f'\nWYNIK: {len(wyniki) - len(zle)}/{len(wyniki)} OK')
+    for w in zle:
+        print('  BŁĄD', w[1], '→', w[2])
+    sys.exit(1 if zle else 0)
+
+
+if __name__ == '__main__':
+    main()

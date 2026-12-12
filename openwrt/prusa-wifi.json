@@ -1,0 +1,14 @@
+{
+  "sluchaj": ":8080",
+  "port": "auto",
+  "katalog": "/tmp/prusa-wifi",
+  "limit_plikow_mb": 16,
+  "min_wolny_ram_mb": 20,
+  "klucz_api": "",
+  "auto_laczenie": false,
+  "drukuj_z": "sd",
+  "cisza_s": 10,
+  "po_otwarciu_ms": 2500,
+  "plik_karty": "/etc/prusa-wifi-karta.idx",
+  "szybki_zapis": true
+}

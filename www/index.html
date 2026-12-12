@@ -1,0 +1,258 @@
+<!DOCTYPE html>
+<html lang="pl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Prusa MK3S+ — druk przez Wi-Fi</title>
+<style>
+:root{--tlo:#f3f4f6;--karta:#fff;--tekst:#1f2937;--szary:#6b7280;--linia:#e5e7eb;--akcent:#ea580c;--ok:#16a34a;--uwaga:#d97706;--zle:#dc2626;--nieb:#2563eb}
+@media (prefers-color-scheme:dark){:root{--tlo:#111317;--karta:#1b1e24;--tekst:#e5e7eb;--szary:#9ca3af;--linia:#2d323b}}
+*{box-sizing:border-box}
+body{margin:0;font:15px/1.45 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;background:var(--tlo);color:var(--tekst)}
+header{display:flex;align-items:center;gap:12px;padding:14px 18px;background:var(--karta);border-bottom:1px solid var(--linia);position:sticky;top:0;z-index:2}
+header h1{font-size:17px;margin:0;flex:1}
+.znak{display:inline-block;padding:3px 10px;border-radius:999px;font-size:13px;font-weight:600;color:#fff;background:var(--szary)}
+.znak.ok{background:var(--ok)}.znak.uwaga{background:var(--uwaga)}.znak.zle{background:var(--zle)}.znak.nieb{background:var(--nieb)}
+main{max-width:1100px;margin:0 auto;padding:14px;display:grid;gap:14px;grid-template-columns:repeat(auto-fit,minmax(330px,1fr))}
+section{background:var(--karta);border:1px solid var(--linia);border-radius:12px;padding:14px 16px}
+section h2{font-size:14px;text-transform:uppercase;letter-spacing:.04em;color:var(--szary);margin:0 0 10px}
+.szeroka{grid-column:1/-1}
+.wiersz{display:flex;justify-content:space-between;gap:10px;padding:3px 0}
+.wiersz span:first-child{color:var(--szary);flex-shrink:0}
+.wiersz span:last-child{min-width:0;overflow-wrap:anywhere}
+.temp{display:flex;gap:12px;margin:6px 0 10px}
+.temp div{flex:1;border:1px solid var(--linia);border-radius:10px;padding:8px 10px}
+.temp b{font-size:24px}.temp small{color:var(--szary)}
+.pasek{height:12px;background:var(--linia);border-radius:999px;overflow:hidden;margin:8px 0}
+.pasek i{display:block;height:100%;background:var(--akcent);width:0;transition:width .4s}
+button,select,input[type=text]{font:inherit;border-radius:8px;border:1px solid var(--linia);background:var(--karta);color:var(--tekst);padding:7px 12px}
+button{cursor:pointer;background:var(--akcent);color:#fff;border-color:var(--akcent);font-weight:600}
+button.drugi{background:transparent;color:var(--tekst);border-color:var(--linia)}
+button.zle{background:var(--zle);border-color:var(--zle)}
+button:disabled{opacity:.45;cursor:default}
+.przyciski{display:flex;flex-wrap:wrap;gap:8px;margin-top:10px}
+table{width:100%;border-collapse:collapse;font-size:14px}
+td,th{padding:6px 4px;border-bottom:1px solid var(--linia);text-align:left;vertical-align:top}
+td:first-child{overflow-wrap:anywhere}
+th{color:var(--szary);font-weight:500}
+td.akcje{white-space:nowrap;text-align:right}
+td.akcje button{padding:4px 8px;font-size:13px;margin-left:4px}
+pre{margin:0;max-height:280px;overflow:auto;font:12px/1.4 ui-monospace,Consolas,monospace;background:var(--tlo);border-radius:8px;padding:8px;white-space:pre-wrap;word-break:break-all}
+.male{font-size:13px;color:var(--szary)}
+.kom{padding:8px 12px;border-radius:8px;background:var(--tlo);margin-bottom:8px;font-size:14px}
+.ukryte{display:none}
+label{display:block;margin:6px 0}
+input[type=file],select{max-width:100%}
+@media (max-width:640px){#pliki tr{display:flex;flex-wrap:wrap;column-gap:12px;border-bottom:1px solid var(--linia);padding:4px 0}#pliki td{border:0;padding:2px 4px}#pliki td:first-child,#pliki td.akcje{flex:1 1 100%}#pliki td.akcje{text-align:left;white-space:normal}#pliki td.akcje button{white-space:nowrap;margin:2px 6px 2px 0}.tPliki thead{display:none}}
+.dwa{display:flex;gap:8px}.dwa input{flex:1}
+</style>
+</head>
+<body>
+<header>
+  <h1>Prusa MK3S+ · druk przez Wi-Fi</h1>
+  <span id="znak" class="znak">…</span>
+</header>
+<main>
+  <section>
+    <h2>Drukarka</h2>
+    <div id="komunikat" class="kom ukryte"></div>
+    <div class="temp">
+      <div><small>Dysza</small><br><b id="tDysza">–</b> <small id="tDyszaCel"></small></div>
+      <div><small>Stół</small><br><b id="tStol">–</b> <small id="tStolCel"></small></div>
+    </div>
+    <div class="wiersz"><span>Połączenie</span><span id="polaczenie">–</span></div>
+    <div class="wiersz"><span>Firmware</span><span id="firmware">–</span></div>
+    <div class="wiersz"><span>Zajęta</span><span id="zajeta">–</span></div>
+    <div class="przyciski">
+      <button id="bPolacz" class="drugi" onclick="akcja('polacz')">Połącz</button>
+      <button id="bRozlacz" class="drugi" onclick="potwierdz('Rozłączyć program od drukarki?')&&akcja('rozlacz')">Rozłącz</button>
+    </div>
+  </section>
+
+  <section>
+    <h2>Wydruk</h2>
+    <div id="brakDruku" class="male">Nic nie jest drukowane.</div>
+    <div id="druk" class="ukryte">
+      <div class="wiersz"><span>Plik</span><span id="dPlik"></span></div>
+      <div class="wiersz"><span>Skąd</span><span id="dZrodlo"></span></div>
+      <div class="wiersz"><span>Stan</span><span id="dStan"></span></div>
+      <div class="pasek"><i id="dPasek"></i></div>
+      <div class="wiersz"><span>Postęp</span><span id="dProcent"></span></div>
+      <div class="wiersz"><span>Pozostało</span><span id="dPozostalo"></span></div>
+      <div class="wiersz"><span>Czas druku</span><span id="dCzas"></span></div>
+      <div id="dKom" class="male"></div>
+      <div class="przyciski">
+        <button id="bPauza" onclick="akcja('pauza')">Pauza</button>
+        <button id="bWznow" onclick="akcja('wznow')">Wznów</button>
+        <button id="bAnuluj" class="zle" onclick="potwierdz('Anulować wydruk?')&&akcja('anuluj')">Anuluj</button>
+      </div>
+    </div>
+    <div id="zapis" class="ukryte" style="margin-top:14px">
+      <h2>Zapis na kartę SD</h2>
+      <div class="wiersz"><span>Plik</span><span id="zPlik"></span></div>
+      <div class="wiersz"><span>Stan</span><span id="zStan"></span></div>
+      <div class="pasek"><i id="zPasek"></i></div>
+      <div class="wiersz"><span>Postęp</span><span id="zProcent"></span></div>
+      <div class="wiersz"><span>Prędkość</span><span id="zPredkosc"></span></div>
+      <div class="wiersz"><span>Zostało</span><span id="zPozostalo"></span></div>
+      <div id="zKom" class="male"></div>
+      <div class="przyciski"><button id="bPrzerwij" class="zle" onclick="potwierdz('Przerwać zapis na kartę?')&&akcja('anuluj')">Przerwij zapis</button></div>
+    </div>
+    <div id="oczekuje" class="kom ukryte"></div>
+  </section>
+
+  <section>
+    <h2>Wyślij plik</h2>
+    <input type="file" id="plik" accept=".gcode,.gco,.g">
+    <label>Po wysłaniu:
+      <select id="cel">
+        <option value="router">tylko zapisz w routerze</option>
+        <option value="usb">drukuj od razu (przez USB)</option>
+        <option value="sd-druk">zapisz na kartę SD i drukuj z karty</option>
+        <option value="sd">tylko zapisz na kartę SD</option>
+      </select>
+    </label>
+    <div class="przyciski"><button onclick="wyslijPlik()">Wyślij</button></div>
+    <div class="pasek ukryte" id="wPasekB"><i id="wPasek"></i></div>
+    <div id="wKom" class="male"></div>
+  </section>
+
+  <section class="szeroka">
+    <h2>Pliki w routerze</h2>
+    <table class="tPliki"><thead><tr><th>Plik</th><th>Rozmiar</th><th>Czas</th><th>Filament</th><th></th></tr></thead><tbody id="pliki"></tbody></table>
+    <div class="male" id="pamiec" style="margin-top:6px"></div>
+    <div class="male">Plik znika z routera po skopiowaniu na kartę albo po zakończonym wydruku. Zostaje, gdy wydruk anulowano albo przerwał go błąd.</div>
+  </section>
+
+  <section>
+    <h2>Karta SD drukarki</h2>
+    <table><tbody id="sdPliki"></tbody></table>
+    <div class="przyciski"><button class="drugi" onclick="akcja('sd-lista')">Odśwież listę</button></div>
+  </section>
+
+  <section>
+    <h2>Sterowanie</h2>
+    <div class="przyciski">
+      <button class="drugi" onclick="gcode('M104 S215\nM140 S60')">Podgrzej PLA</button>
+      <button class="drugi" onclick="gcode('M104 S240\nM140 S85')">Podgrzej PETG</button>
+      <button class="drugi" onclick="gcode('M104 S0\nM140 S0')">Wyłącz grzanie</button>
+      <button class="drugi" onclick="potwierdz('Bazowanie osi (G28)?')&&gcode('G28')">Bazowanie</button>
+      <button class="drugi" onclick="gcode('M84')">Silniki wył.</button>
+    </div>
+    <div class="dwa" style="margin-top:10px">
+      <input type="text" id="gkod" placeholder="G-code, np. M117 Hej" onkeydown="if(event.key==='Enter')wyslijGkod()">
+      <button onclick="wyslijGkod()">Wyślij</button>
+    </div>
+  </section>
+
+  <section class="szeroka">
+    <h2>Konsola</h2>
+    <pre id="konsola"></pre>
+  </section>
+
+  <section class="szeroka">
+    <h2>Ustawienia</h2>
+    <label>„Wyślij i drukuj” z PrusaSlicera drukuje:
+      <select id="drukujZ" onchange="ustaw({drukuj_z:this.value})">
+        <option value="usb">od razu przez USB (szybki start; zanik prądu routera przerywa druk)</option>
+        <option value="sd">z karty SD (najpierw zapis na kartę; druk przeżyje zanik prądu routera)</option>
+      </select>
+    </label>
+    <label>Zapis na kartę SD:
+      <select id="szybkiZapis" onchange="ustaw({szybki_zapis:this.value==='1'})">
+        <option value="1">szybko (kilka linii naraz; plik sprawdzany po zapisie, przy błędzie kopiowany jeszcze raz po jednej linii)</option>
+        <option value="0">po jednej linii (wolniej, jak w wersji 1.1)</option>
+      </select>
+    </label>
+    <p class="male">Reset przy połączeniu: otwarcie portu USB restartuje drukarkę, co przerwałoby druk z karty, jeśli router uruchomi się w trakcie.
+      Po wyłączeniu resetu program może sam łączyć się po starcie routera. Przed aktualizacją firmware'u drukarki przez USB włącz reset z powrotem.
+      Teraz: <b id="autoStan">–</b></p>
+    <div class="przyciski">
+      <button class="drugi" onclick="potwierdz('Wysłać do układu USB drukarki polecenie ;C32u2_RMD (wyłącz reset przy połączeniu)?')&&akcja('reset-wylacz')">Wyłącz reset przy połączeniu</button>
+      <button class="drugi" onclick="potwierdz('Wysłać ;C32u2_RME (przywróć reset przy połączeniu)?')&&akcja('reset-wlacz')">Przywróć reset</button>
+    </div>
+    <p class="male">PrusaSlicer: Drukarka fizyczna → typ hosta <b>OctoPrint</b>, adres <b id="adres"></b>, klucz API pusty.</p>
+  </section>
+</main>
+<script>
+const $=id=>document.getElementById(id);
+const esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const potwierdz=t=>confirm(t);
+$('adres').textContent=location.host;
+function mb(b){return b>=1048576?(b/1048576).toFixed(1)+'\u00a0MB':(b/1024).toFixed(0)+'\u00a0kB'}
+function czas(s){s=Math.max(0,Math.round(s));const h=Math.floor(s/3600),m=Math.floor(s%3600/60);return h?`${h} h ${m} min`:m?`${m} min ${s%60} s`:`${s} s`}
+async function post(url,obj){
+  const r=await fetch(url,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(obj)});
+  const j=await r.json().catch(()=>({}));
+  if(!r.ok)alert(j.blad||('Błąd '+r.status));
+  odswiez();return r.ok;
+}
+const akcja=(a,plik,cel)=>post('/api/akcja',{akcja:a,plik:plik||'',cel:cel||''});
+const gcode=g=>post('/api/gcode',{gcode:g});
+const ustaw=o=>post('/api/ustawienia',o);
+function wyslijGkod(){const v=$('gkod').value.trim();if(v){gcode(v);$('gkod').value=''}}
+function wyslijPlik(){
+  const f=$('plik').files[0];if(!f){alert('Wybierz plik');return}
+  const fd=new FormData();fd.append('cel',$('cel').value);fd.append('file',f,f.name);
+  const x=new XMLHttpRequest();x.open('POST','/api/files/local');
+  $('wPasekB').classList.remove('ukryte');$('wKom').textContent='Wysyłanie…';
+  x.upload.onprogress=e=>{if(e.lengthComputable)$('wPasek').style.width=(100*e.loaded/e.total)+'%'};
+  x.onload=()=>{let j={};try{j=JSON.parse(x.responseText)}catch(e){}
+    $('wKom').textContent=x.status<300?'Wysłano: '+(j.plik?.nazwa||f.name):(j.blad||'Błąd '+x.status);
+    $('wPasekB').classList.add('ukryte');$('wPasek').style.width='0';odswiez()};
+  x.onerror=()=>{$('wKom').textContent='Błąd połączenia';$('wPasekB').classList.add('ukryte')};
+  x.send(fd);
+}
+const opisPol={brak:['Drukarka nie jest wpięta w USB routera','zle'],rozlaczona:['Wpięta, nie połączono','uwaga'],czeka:['Nie odpowiada (wyłączona?)','uwaga'],gotowa:['Gotowa','ok']};
+const opisDruk={drukuje:'drukuje',pauza:'pauza',anulowanie:'anulowanie…',zakonczony:'zakończony',anulowany:'anulowany',blad:'błąd'};
+const opisZapis={zapis:'zapisywanie…',gotowe:'gotowe',blad:'błąd',przerwany:'przerwany'};
+let ostatniKom=0;
+function rysuj(j){
+  const s=j.stan,d=s.druk,z=s.zapis;
+  const aktywny=d&&['drukuje','pauza','anulowanie'].includes(d.stan);
+  const zapisTrwa=z&&z.stan==='zapis';
+  let [tekst,klasa]=opisPol[s.polaczenie]||['?',''];
+  if(s.polaczenie==='gotowa'&&aktywny){tekst=d.stan==='pauza'?'Pauza':'Drukuje '+Math.floor(d.procent)+'%';klasa='nieb'}
+  else if(s.polaczenie==='gotowa'&&zapisTrwa){tekst='Zapis na kartę '+Math.floor(z.procent)+'%';klasa='nieb'}
+  $('znak').textContent=tekst;$('znak').className='znak '+klasa;
+  $('polaczenie').textContent=(opisPol[s.polaczenie]||['?'])[0]+(s.port?' ('+s.port+')':'');
+  $('firmware').textContent=s.firmware?(s.firmware+(s.model?' · '+s.model:'')):'–';
+  const tOk=s.polaczenie==='gotowa'&&s.teraz-s.temp_czas<15;
+  $('tDysza').textContent=tOk?s.temp.dysza.toFixed(1)+' °C':'–';$('tDyszaCel').textContent=tOk&&s.temp.dysza_cel>0?'→\u00a0'+s.temp.dysza_cel.toFixed(0):'';
+  $('tStol').textContent=tOk?s.temp.stol.toFixed(1)+' °C':'–';$('tStolCel').textContent=tOk&&s.temp.stol_cel>0?'→\u00a0'+s.temp.stol_cel.toFixed(0):'';
+  $('zajeta').textContent=s.teraz-s.zajeta_czas<5?s.zajeta:'nie';
+  $('bPolacz').disabled=!(s.polaczenie==='rozlaczona');$('bRozlacz').disabled=!(s.polaczenie==='gotowa'||s.polaczenie==='czeka');
+  if(s.komunikat&&s.teraz-s.kom_czas<120){$('komunikat').textContent=new Date(s.kom_czas*1000).toLocaleTimeString('pl-PL')+' · '+s.komunikat;$('komunikat').classList.remove('ukryte')}else $('komunikat').classList.add('ukryte');
+  $('brakDruku').classList.toggle('ukryte',!!d);$('druk').classList.toggle('ukryte',!d);
+  if(d){
+    $('dPlik').textContent=d.plik;$('dZrodlo').textContent=d.zrodlo==='sd'?'karta SD drukarki':'router (USB)';
+    $('dStan').textContent=(opisDruk[d.stan]||d.stan)+(d.pauza_drukarki?' — drukarka czeka (np. zmiana filamentu, dokończ na panelu)':'');
+    $('dPasek').style.width=d.procent+'%';$('dProcent').textContent=d.procent.toFixed(1)+' %'+(d.zrodlo==='usb'&&d.linie_razem?` (${d.linie} / ${d.linie_razem} linii)`:'');
+    $('dPozostalo').textContent=d.pozostalo_min>=0&&aktywny?czas(d.pozostalo_min*60)+' (koniec ok. '+new Date((s.teraz+d.pozostalo_min*60)*1000).toLocaleTimeString('pl-PL',{hour:'2-digit',minute:'2-digit'})+')':'–';
+    $('dCzas').textContent=czas(d.czas_s)+(d.ponowienia?` · ponowień linii: ${d.ponowienia}`:'');
+    $('dKom').textContent=d.komunikat||'';
+    $('bPauza').disabled=!(aktywny&&d.stan==='drukuje');$('bWznow').disabled=!(aktywny&&d.stan==='pauza');$('bAnuluj').disabled=!(aktywny&&d.stan!=='anulowanie');
+  }
+  $('zapis').classList.toggle('ukryte',!z);
+  if(z){
+    $('zPlik').textContent=z.plik+' → '+z.sd_nazwa;$('zStan').textContent=(opisZapis[z.stan]||z.stan)+(zapisTrwa?(z.szybki?' · szybko':' · po jednej linii'):'')+(z.ponowienia?' · błędy transmisji: '+z.ponowienia:'')+(z.drukuj_po&&zapisTrwa?' (potem druk z karty)':'');
+    $('zPasek').style.width=z.procent+'%';$('zProcent').textContent=z.procent.toFixed(1)+' %';
+    $('zPredkosc').textContent=z.kb_na_s?z.kb_na_s.toFixed(1)+' kB/s · '+z.linii_na_s.toFixed(0)+' linii/s':'–';
+    $('zPozostalo').textContent=zapisTrwa&&z.pozostalo_s?czas(z.pozostalo_s):'–';$('zKom').textContent=z.komunikat||'';
+    $('bPrzerwij').disabled=!zapisTrwa;
+  }
+  $('oczekuje').classList.toggle('ukryte',!s.oczekuje);$('oczekuje').textContent=s.oczekuje?'Czeka na drukarkę: '+s.oczekuje:'';
+  const zajety=aktywny||zapisTrwa;
+  $('pliki').innerHTML=(j.pliki||[]).map(p=>`<tr><td>${esc(p.nazwa)}${p.sd_nazwa&&(s.sd_pliki||[]).some(x=>x.nazwa.toUpperCase()===p.sd_nazwa.toUpperCase())?`<br><span class="male">na karcie: ${esc(p.sd_nazwa)}</span>`:''}</td><td>${mb(p.rozmiar)}</td><td>${esc(p.szac_czas||'–')}</td><td>${esc(p.filament_g?p.filament_g+' g':'')} ${esc(p.typ||'')}</td>
+    <td class="akcje"><button ${zajety?'disabled':''} onclick="akcja('drukuj','${esc(p.nazwa)}','usb')">Drukuj</button><button ${zajety?'disabled':''} onclick="akcja('drukuj','${esc(p.nazwa)}','sd')" title="zapisz na kartę i drukuj z karty">Karta + druk</button><button class="drugi" ${zajety?'disabled':''} onclick="akcja('na-karte','${esc(p.nazwa)}')">Na kartę</button><button class="drugi" onclick="potwierdz('Usunąć plik z routera?')&&akcja('usun','${esc(p.nazwa)}')">Usuń</button></td></tr>`).join('')||'<tr><td class="male" colspan="5">Brak plików. Wyślij z PrusaSlicera albo powyżej.</td></tr>';
+  const pm=j.pamiec;$('pamiec').textContent=`Pliki w pamięci routera: ${mb(pm.pliki_gz)} z ${mb(pm.limit)}`+(pm.wolny_ram>=0?` · wolny RAM routera: ${mb(pm.wolny_ram)}`:'')+' · pliki znikają po restarcie routera.';
+  $('sdPliki').innerHTML=s.polaczenie!=='gotowa'?'<tr><td class="male">Brak połączenia z drukarką.</td></tr>':!s.sd_karta?'<tr><td class="male">Brak karty albo lista nieznana.</td></tr>':
+    (s.sd_pliki||[]).map(p=>`<tr><td>${esc(p.nazwa)}${p.opis?`<br><span class="male">${esc(p.opis)}</span>`:''}</td><td>${mb(p.rozmiar)}</td><td class="akcje"><button ${zajety?'disabled':''} onclick="akcja('sd-drukuj','${esc(p.nazwa)}')">Drukuj</button><button class="drugi" ${zajety?'disabled':''} onclick="potwierdz('Usunąć z karty ${esc(p.nazwa)}?')&&akcja('sd-usun','${esc(p.nazwa)}')">Usuń</button></td></tr>`).join('')||'<tr><td class="male">Karta jest pusta.</td></tr>';
+  $('drukujZ').value=s.drukuj_z;$('szybkiZapis').value=s.szybki_zapis?'1':'0';$('autoStan').textContent=s.auto_laczenie?'program łączy się sam (reset wyłączony)':'program łączy się dopiero po „Połącz” albo przy wysłaniu do druku';
+  const k=$('konsola'),naDole=k.scrollTop+k.clientHeight>=k.scrollHeight-5;k.textContent=(j.konsola||[]).join('\n');if(naDole)k.scrollTop=k.scrollHeight;
+}
+async function odswiez(){try{const r=await fetch('/api/stan',{cache:'no-store'});rysuj(await r.json())}catch(e){$('znak').textContent='Brak połączenia z routerem';$('znak').className='znak zle'}}
+odswiez();setInterval(odswiez,1500);
+</script>
+</body>
+</html>
