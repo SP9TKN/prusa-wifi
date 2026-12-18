@@ -35,6 +35,9 @@ pozostały czas.</sub></p>
 - **Sam łączy się po starcie routera**, jeśli na to pozwolisz, po wyłączeniu resetu drukarki przy połączeniu (zobacz
   [Reset przy połączeniu](#reset-przy-połączeniu)).
 - **Historia temperatur** z 24 godzin (próbka co 5 s) pod `/api/historia`, do własnych wykresów.
+- **Kopia drukowanego pliku do podglądu G-code** (nowość w 1.3): router trzyma plik dokładnie taki, jak na karcie,
+  i podaje, w którym miejscu pliku jest drukarka, więc inny program może narysować model i wydrukowaną już część.
+  Zobacz [Kopia do podglądu](#kopia-do-podglądu-g-code).
 
 <p align="center">
   <img src="docs/images/web-sd-copy.png" width="600" alt="Kopiowanie lamp_shade_0.2mm_PLA_MK3S_6h40m.gcode na kartę jako LAMPSH01.GCO w trybie szybkim: 38 %, 8,3 kB/s, zostało 19 s">
@@ -72,11 +75,11 @@ flowchart LR
 
    | `DISTRIB_ARCH` zaczyna się od | Plik | Typowe routery |
    |---|---|---|
-   | `mipsel_` | `prusa-wifi-1.2.1-linux-mipsle-softfloat` | MediaTek MT7621, MT76x8 (ramips) — **sprawdzony** |
-   | `mips_` | `prusa-wifi-1.2.1-linux-mips-softfloat` | Atheros, Qualcomm (ath79) |
-   | `arm_cortex-a7`, `arm_cortex-a9`, … | `prusa-wifi-1.2.1-linux-armv7` | IPQ40xx, mvebu |
-   | `aarch64_` | `prusa-wifi-1.2.1-linux-arm64` | MediaTek Filogic, 64-bitowe Raspberry Pi |
-   | `x86_64` | `prusa-wifi-1.2.1-linux-amd64` | komputery x86 |
+   | `mipsel_` | `prusa-wifi-1.3-linux-mipsle-softfloat` | MediaTek MT7621, MT76x8 (ramips) — **sprawdzony** |
+   | `mips_` | `prusa-wifi-1.3-linux-mips-softfloat` | Atheros, Qualcomm (ath79) |
+   | `arm_cortex-a7`, `arm_cortex-a9`, … | `prusa-wifi-1.3-linux-armv7` | IPQ40xx, mvebu |
+   | `aarch64_` | `prusa-wifi-1.3-linux-arm64` | MediaTek Filogic, 64-bitowe Raspberry Pi |
+   | `x86_64` | `prusa-wifi-1.3-linux-amd64` | komputery x86 |
 
    Na prawdziwym sprzęcie działała tylko wersja `mipsle`. Pozostałe są budowane tak samo, ale niesprawdzone.
 
@@ -86,7 +89,7 @@ flowchart LR
 3. Skopiuj pliki z komputera (`ROUTER` to adres routera):
 
    ```sh
-   scp -O prusa-wifi-1.2.1-linux-mipsle-softfloat root@ROUTER:/usr/bin/prusa-wifi
+   scp -O prusa-wifi-1.3-linux-mipsle-softfloat root@ROUTER:/usr/bin/prusa-wifi
    scp -O openwrt/prusa-wifi.init root@ROUTER:/etc/init.d/prusa-wifi
    scp -O openwrt/prusa-wifi.json root@ROUTER:/etc/prusa-wifi.json
    ```
@@ -118,7 +121,7 @@ Skrypt startowy ustawia `GOMEMLIMIT=24MiB GOGC=50`, żeby Go wcześniej oddawał
 
 Dodaj drukarkę fizyczną (ikona koła zębatego obok wyboru drukarki), wybierz typ hosta **OctoPrint**, jako adres wpisz
 `ROUTER:8080`, a klucz API zostaw pusty (albo wpisz `klucz_api` z ustawień). *Test* powinien zgłosić działające
-połączenie; `http://ROUTER:8080/api/version` pokazuje `OctoPrint 1.10.0 (prusa-wifi 1.2.1)`.
+połączenie; `http://ROUTER:8080/api/version` pokazuje `OctoPrint 1.10.0 (prusa-wifi 1.3)`.
 
 Co robi *Wyślij i drukuj*, ustawia się na stronie (*Ustawienia*): druk przez USB z routera albo zapis na kartę SD i
 druk z karty.
@@ -150,6 +153,7 @@ tego pliku):
 | `po_otwarciu_ms` | `2500` | czekanie po otwarciu portu, aż drukarka wystartuje |
 | `plik_karty` | w `katalog` | indeks plików skopiowanych na kartę (długie nazwy); trzymaj go na flashu, np. `/etc/prusa-wifi-karta.idx` |
 | `szybki_zapis` | `true` | szybkie kopiowanie na kartę; `false` kopiuje po jednej linii |
+| `limit_kopii_mb` | `8` | największa [kopia do podglądu](#kopia-do-podglądu-g-code), po kompresji; `0` wyłącza kopie |
 
 Opcje wiersza poleceń mają pierwszeństwo przed plikiem: `-konfig ŚCIEŻKA` (domyślnie `/etc/prusa-wifi.json`), `-port`,
 `-sluchaj`, `-katalog` i `-cisza`.
@@ -193,6 +197,31 @@ Dlatego prusa-wifi:
 Na MK3S+ daje to 7,8 kB/s zamiast 3,7 kB/s. Testy przepuszczają to samo kopiowanie przez model portu szeregowego
 firmware'u z losowymi błędami bajtów i sprawdzają, że zły plik nigdy nie zostaje uznany za dobry.
 
+### Kopia do podglądu G-code
+
+Drukarka nie oddaje przez USB plików z karty, więc podgląd G-code na innym urządzeniu w sieci nie ma czego pokazać.
+Od wersji 1.3 router trzyma kopię pliku, który zapisuje na kartę, bajt w bajt taką, jak na karcie: polecenia bez
+komentarzy, bez białych znaków na brzegach, każda linia zakończona CR LF, bez linii z `M28` albo `M29` (drukarka
+zakończyłaby na nich plik). Pozycja, którą drukarka podaje w czasie druku z karty (`M27`, *SD printing byte X/Y*),
+wskazuje więc to samo miejsce w kopii. Kopia leży skompresowana w RAM (`<katalog>/kopie`); plik na 2 godziny druku to
+ok. 0,8 MB.
+
+Kopia służy do oglądania bieżącego wydruku, więc router trzyma jedną: ostatnio wysłanego pliku (i drukowanego, jeśli to
+inny plik). Znika po zakończeniu jego druku (udanym, anulowanym albo z błędem), po wysłaniu na kartę następnego pliku,
+po usunięciu pliku z karty oraz po wyłączeniu albo restarcie drukarki. Plik, który już jest na karcie i przyjdzie
+z PrusaSlicera jeszcze raz, dostaje nową kopię bez ponownego zapisu na kartę. Plik, którego kopia byłaby większa niż
+`limit_kopii_mb`, nie dostaje jej, a kopiowanie na kartę i tak się odbywa. Wysyłane pliki mają pierwszeństwo: gdy
+routerowi brakuje RAM na wysyłany plik, kopia znika.
+
+- `GET /api/kopia?nazwa=NAZWA.GCO` zwraca kopię (`text/plain`; z `Accept-Encoding: gzip` zapisany gzip bez zmian,
+  inaczej rozpakowywany w trakcie wysyłania). Nagłówki `X-Kopia-Rozmiar` i `X-Kopia-Kiedy` podają rozmiar na karcie
+  i czas skopiowania pliku (sekundy uniksowe). Bez kopii: `404 {"blad": "brak kopii"}`. Wielkość liter w nazwie nie ma
+  znaczenia. W trakcie kopiowania na kartę albo druku przez USB pobieranie jest spowolnione, żeby im nie przeszkadzało.
+- `GET /api/stan` ma pola `stan.sd_pliki[].kopia` (router ma kopię tego pliku o tym samym rozmiarze),
+  `stan.druk.sd_nazwa` (nazwa 8.3 drukowanego pliku), `stan.druk.bajt` i `stan.druk.bajty` (pozycja i rozmiar: z `M27`
+  przy druku z karty, wysłane bajty przy druku przez USB) oraz `pamiec.kopie_gz`, `pamiec.kopie_limit`,
+  `pamiec.kopie_ile`.
+
 ### Czas
 
 Programy w Go na OpenWrt nie mają bazy stref czasowych, więc konsola pokazuje czas polski (CET/CEST, z wbudowanymi
@@ -214,8 +243,8 @@ działa tylko na Linuksie; na innych systemach program może rozmawiać z symula
 
 - `go test ./...` uruchamia testy jednostkowe.
 - `python testy/test_calosc.py` sprawdza cały program z symulatorem drukarki `testy/sym_drukarka.py`: wysyłanie, druk
-  przez USB i z karty, pauzy, restarty drukarki, akcje z pokrętła i kopiowanie na kartę przez model portu szeregowego
-  firmware'u z błędami transmisji. Jest napisany pod Windows i uruchamia `prusa-wifi.exe` z katalogu głównego
+  przez USB i z karty, pauzy, restarty drukarki, akcje z pokrętła, kopiowanie na kartę przez model portu szeregowego
+  firmware'u z błędami transmisji oraz kopie do podglądu. Jest napisany pod Windows i uruchamia `prusa-wifi.exe` z katalogu głównego
   repozytorium, więc najpierw zbuduj go poleceniem `go build -o prusa-wifi.exe .`.
 
 ## Bezpieczeństwo

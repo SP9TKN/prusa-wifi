@@ -53,6 +53,7 @@ type Magazyn struct {
 	uzywane  map[string]int
 	muKarty  sync.Mutex
 	idxKarty string // plik indeksu karty; pusty = <katalog>/karta.idx
+	kopie    *Kopie // kopie plików z karty (do podglądu): ustępują miejsca wgrywanym plikom
 }
 
 // WpisKarty — plik skopiowany przez program na kartę. Zostaje po usunięciu pliku z routera,
@@ -311,7 +312,11 @@ func (m *Magazyn) Zapisz(nazwa string, r io.Reader, dlugosc int64) (MetaPliku, e
 		oczekiwane = 4 << 20
 	}
 	if w := wolnyRAM(); w >= 0 && w-oczekiwane < m.minWolny {
-		return MetaPliku{}, ErrPamiec
+		// wgrywany plik ma pierwszeństwo: najpierw usuwamy kopie do podglądu
+		m.kopie.ZwolnijRAM(m.minWolny + oczekiwane)
+		if w := wolnyRAM(); w >= 0 && w-oczekiwane < m.minWolny {
+			return MetaPliku{}, ErrPamiec
+		}
 	}
 	if oczekiwane > m.limit {
 		return MetaPliku{}, ErrLimit
@@ -358,8 +363,11 @@ func (m *Magazyn) Zapisz(nazwa string, r io.Reader, dlugosc int64) (MetaPliku, e
 			razem += int64(n)
 			if razem-kontrola >= 1<<20 {
 				kontrola = razem
-				if w := wolnyRAM(); w >= 0 && w < m.minWolny/2 {
-					return porazka(ErrPamiec)
+				if w := wolnyRAM(); w >= 0 && w < m.minWolny {
+					m.kopie.ZwolnijRAM(m.minWolny)
+					if w := wolnyRAM(); w >= 0 && w < m.minWolny/2 {
+						return porazka(ErrPamiec)
+					}
 				}
 				if st, err := f.Stat(); err == nil && st.Size() > m.limit {
 					return porazka(ErrLimit)
@@ -517,15 +525,26 @@ func (m *Magazyn) Otworz(nazwa string) (*Czytnik, MetaPliku, error) {
 	return &Czytnik{f: f, gz: gz, br: bufio.NewReaderSize(l, 16<<10), licz: l}, mp, nil
 }
 
+// polecenie — linia pliku tak, jak idzie do drukarki: bez komentarza i bez białych znaków z brzegów ("" = nic).
+func polecenie(l string) string {
+	if i := strings.IndexByte(l, ';'); i >= 0 {
+		l = l[:i]
+	}
+	return strings.TrimSpace(l)
+}
+
+// pominietaNaKarcie — linii z „M28” albo „M29” nie zapisujemy na kartę: drukarka w trakcie zapisu kończy plik
+// na każdej linii zawierającej „M29”.
+func pominietaNaKarcie(l string) bool {
+	return strings.HasPrefix(l, "M28") || strings.Contains(l, "M29")
+}
+
 // Linia zwraca kolejne polecenie (bez komentarza); ok=false na końcu pliku.
 func (c *Czytnik) Linia() (string, bool, error) {
 	for {
 		l, err := c.br.ReadString('\n')
 		if len(l) > 0 {
-			if i := strings.IndexByte(l, ';'); i >= 0 {
-				l = l[:i]
-			}
-			l = strings.TrimSpace(l)
+			l = polecenie(l)
 			if l != "" {
 				return l, true, nil
 			}

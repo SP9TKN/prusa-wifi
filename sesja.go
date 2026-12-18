@@ -377,8 +377,7 @@ func (s *sesja) liniaZPliku() (string, bool) {
 			z.koniecPliku = true
 			return "", false
 		}
-		if z.tryb == trybZapisSD && (strings.HasPrefix(l, "M28") || strings.Contains(l, "M29")) {
-			// drukarka w trakcie zapisu kończy plik na każdej linii zawierającej „M29”
+		if z.tryb == trybZapisSD && pominietaNaKarcie(l) {
 			s.d.konsola("! Pominięto przy zapisie na kartę: " + l)
 			continue
 		}
@@ -959,6 +958,7 @@ func (s *sesja) zlec(o zlecenie) error {
 			} else {
 				s.d.komunikat("Plik jest już na karcie jako " + m.SDNazwa)
 			}
+			s.kopiaZRoutera(o.nazwa, m)
 			s.usunZRoutera(o.nazwa, m.Wgrany, "jest już na karcie")
 			return nil
 		}
@@ -972,13 +972,21 @@ func (s *sesja) zlec(o zlecenie) error {
 	s.z = z
 	if o.tryb == "drukuj" {
 		z.tryb = trybUSB
+		klucz := ""
+		if s.naKarcie(meta) {
+			s.kopiaZRoutera(o.nazwa, meta)
+			klucz = strings.ToUpper(meta.SDNazwa)
+		}
+		bajty := meta.BajtyBezKom + meta.Linie
 		s.d.zm(func(st *Stan) {
-			st.Druk = &StanDruku{Zrodlo: "usb", Plik: o.nazwa, Stan: DrukDrukuje, PozostaloMin: -1, Start: z.start.Unix(), LinieRazem: meta.Linie}
+			st.Druk = &StanDruku{Zrodlo: "usb", Plik: o.nazwa, Stan: DrukDrukuje, PozostaloMin: -1, Start: z.start.Unix(), LinieRazem: meta.Linie,
+				SDNazwa: klucz, Bajt: new(int64), Bajty: &bajty}
 		})
 		s.d.komunikat("Start druku przez USB: " + o.nazwa)
 	} else {
 		z.tryb = trybZapisSD
 		z.sdNazwa = s.nazwaSD(meta)
+		s.d.kopie.Usun(z.sdNazwa) // pod tą nazwą powstaje nowy plik
 		z.drukujPo = o.tryb == "na-karte-drukuj"
 		z.trybZlecenia = o.tryb
 		z.szybko = s.d.cfg.Szybki() && !o.wolno
@@ -1104,8 +1112,10 @@ func (s *sesja) sprawdzZapis(karta bool) {
 
 func (s *sesja) zapisPoprawny() {
 	z := s.z
-	s.d.mag.ZapamietajKarte(WpisKarty{SDNazwa: z.sdNazwa, Nazwa: z.nazwa, Skrot: z.meta.Skrot,
-		Bajty: z.bajty + int64(z.linie), Kiedy: time.Now().Unix()})
+	kiedy, rozmiar := time.Now().Unix(), z.bajty+int64(z.linie)
+	s.d.mag.ZapamietajKarte(WpisKarty{SDNazwa: z.sdNazwa, Nazwa: z.nazwa, Skrot: z.meta.Skrot, Bajty: rozmiar, Kiedy: kiedy})
+	// kopia do podglądu — póki plik jest jeszcze w użyciu (nikt go nie podmieni)
+	s.d.kopie.Zachowaj(s.d.mag.plikGz(z.nazwa), MetaKopii{Nazwa: z.sdNazwa, Rozmiar: rozmiar, Kiedy: kiedy, Opis: z.nazwa})
 	czas := time.Since(z.start)
 	jak := "szybki zapis"
 	switch {
@@ -1166,7 +1176,7 @@ func (s *sesja) startSD(sdNazwa, opis string) {
 		plik = sdNazwa
 	}
 	s.d.zm(func(st *Stan) {
-		st.Druk = &StanDruku{Zrodlo: "sd", Plik: plik, Stan: DrukDrukuje, PozostaloMin: -1, Start: now.Unix()}
+		st.Druk = &StanDruku{Zrodlo: "sd", Plik: plik, Stan: DrukDrukuje, PozostaloMin: -1, Start: now.Unix(), SDNazwa: strings.ToUpper(sdNazwa)}
 		st.SDDrukuje = true
 	})
 	s.d.komunikat("Start druku z karty: " + sdNazwa)
@@ -1188,17 +1198,17 @@ func (s *sesja) sdPostep(l string) {
 	if m == nil {
 		return
 	}
-	x, _ := strconv.ParseFloat(m[1], 64)
-	y, _ := strconv.ParseFloat(m[2], 64)
+	x, _ := strconv.ParseInt(m[1], 10, 64)
+	y, _ := strconv.ParseInt(m[2], 10, 64)
 	pct := 0.0
 	if y > 0 {
-		pct = 100 * x / y
+		pct = 100 * float64(x) / float64(y)
 	}
 	now := time.Now()
 	nazwa := strings.TrimPrefix(s.nazwaM27, "/")
 	s.nazwaM27 = ""
 	if s.sd == nil {
-		s.sd = &sdDruk{start: now}
+		s.sd = &sdDruk{start: now, nazwa: s.nazwa83(nazwa)}
 		plik := "plik z karty SD"
 		if nazwa != "" {
 			plik = nazwa
@@ -1212,14 +1222,22 @@ func (s *sesja) sdPostep(l string) {
 		s.d.komunikat("Drukarka drukuje z karty SD: " + plik)
 		s.ostatniM73 = time.Time{}
 	}
+	if s.sd.nazwa == "" && nazwa != "" {
+		s.sd.nazwa = s.nazwa83(nazwa)
+	}
 	s.sd.widziany = true
 	s.sd.procent = pct
 	anul := s.sd.anulowanie
 	pauza := s.sd.pauza
+	sdn := strings.ToUpper(s.sd.nazwa)
 	s.d.zm(func(st *Stan) {
 		st.SDDrukuje = true
 		if st.Druk != nil && st.Druk.Zrodlo == "sd" {
 			st.Druk.Procent = pct
+			st.Druk.Bajt, st.Druk.Bajty = &x, &y
+			if st.Druk.SDNazwa == "" {
+				st.Druk.SDNazwa = sdn
+			}
 			switch {
 			case anul:
 				st.Druk.Stan = DrukAnulowanie
@@ -1462,6 +1480,7 @@ func (s *sesja) restartDrukarki() {
 	}
 	if s.gotowa {
 		s.d.komunikat("Drukarka uruchomiła się ponownie")
+		s.podgladPoWylaczeniu() // wyłączona i włączona szybciej, niż zauważyła cisza (reset przy otwarciu portu nie liczy się)
 	}
 	s.gotowa, s.czekaOk, s.resync, s.znanaLista, s.zbieramListe = false, false, false, false, false
 	s.bezLotu()
@@ -1521,6 +1540,9 @@ func (s *sesja) drukarkaMilczy() {
 	}
 	if s.sd != nil {
 		s.koniecSD(DrukBlad, "Brak kontaktu z drukarką — stan druku z karty nieznany")
+	}
+	if s.gotowa {
+		s.podgladPoWylaczeniu()
 	}
 	s.gotowa, s.czekaOk, s.resync, s.znanaLista = false, false, false, false
 	s.bezLotu()
@@ -1645,6 +1667,8 @@ func (s *sesja) publikuj() {
 			}
 			st.Druk.PozostaloMin = z.m73R
 			st.Druk.PauzaDrukarki = z.pauzaDrukarki && !z.pauzaHosta
+			bajt := z.bajty + int64(z.linie) // wysłane linie w postaci pliku na karcie (z CR LF)
+			st.Druk.Bajt = &bajt
 		}
 		if z != nil && z.tryb == trybZapisSD && st.Zapis != nil {
 			el := now.Sub(z.start).Seconds()
@@ -1677,21 +1701,70 @@ func (s *sesja) koniecDruku(stan, kom string) {
 	s.d.mag.Zwolnij(z.nazwa)
 	s.z = nil
 	czas := time.Since(z.start)
+	klucz := ""
 	s.d.zm(func(st *Stan) {
 		if st.Druk != nil {
+			klucz = st.Druk.SDNazwa
 			st.Druk.Stan = stan
 			st.Druk.Komunikat = kom
 			st.Druk.CzasS = int64(czas.Seconds())
 			if stan == DrukKoniec {
 				st.Druk.Procent = 100
 				st.Druk.PozostaloMin = 0
+				st.Druk.Bajt = st.Druk.Bajty
 			}
 		}
 	})
 	s.d.komunikat(fmt.Sprintf("%s: %s (czas %s, linii %d)", kom, z.nazwa, czas.Round(time.Second), z.linie))
+	s.koniecPodgladu(klucz)
 	if stan == DrukKoniec {
 		s.usunZRoutera(z.nazwa, z.meta.Wgrany, "wydrukowany")
 	}
+}
+
+// koniecPodgladu — druk się skończył (jakkolwiek): kopia do podglądu nie jest już potrzebna.
+func (s *sesja) koniecPodgladu(klucz string) {
+	if klucz != "" && s.d.kopie.Usun(klucz) {
+		s.d.konsola("! Kopia do podglądu " + klucz + " usunięta z routera (koniec druku)")
+	}
+}
+
+// podgladPoWylaczeniu — drukarka wyłączona albo zrestartowana: kopie do podglądu znikają z routera.
+func (s *sesja) podgladPoWylaczeniu() {
+	if n := s.d.kopie.UsunWszystkie(); n > 0 {
+		s.d.konsola("! Kopia do podglądu usunięta z routera (drukarka wyłączona)")
+	}
+}
+
+// kopiaZRoutera — plik z routera, który już leży na karcie (te same polecenia, ta sama długość), a nie ma jeszcze
+// kopii do podglądu (wysłany ponownie, druk przez USB): kopia powstaje, zanim plik zniknie z routera.
+func (s *sesja) kopiaZRoutera(nazwa string, m MetaPliku) {
+	rozmiar := m.BajtyBezKom + m.Linie
+	if !s.naKarcie(m) || s.d.kopie.JestLubBedzie(m.SDNazwa, rozmiar) {
+		return
+	}
+	if teraz, err := s.d.mag.Meta(nazwa); err != nil || teraz.Wgrany != m.Wgrany {
+		return // w międzyczasie wgrano inny plik o tej nazwie
+	}
+	w, _ := s.d.mag.KartaPoNazwieSD(m.SDNazwa)
+	s.d.kopie.Zachowaj(s.d.mag.plikGz(nazwa), MetaKopii{Nazwa: m.SDNazwa, Rozmiar: rozmiar, Kiedy: w.Kiedy, Opis: w.Nazwa})
+}
+
+// nazwa83 — nazwa 8.3 pliku z karty, który podała drukarka (M27 podaje długą nazwę, jeśli plik ją ma).
+func (s *sesja) nazwa83(n string) string {
+	n = strings.TrimPrefix(strings.TrimSpace(n), "/")
+	if n == "" {
+		return ""
+	}
+	for _, p := range s.listaSD {
+		if strings.EqualFold(p.Nazwa, n) || (p.Dluga != "" && strings.EqualFold(p.Dluga, n)) {
+			return p.Nazwa
+		}
+	}
+	if i := strings.LastIndexByte(n, '.'); len(n) <= 12 && i > 0 && i <= 8 && len(n)-i <= 4 && !strings.ContainsAny(n, " /") {
+		return strings.ToUpper(n)
+	}
+	return ""
 }
 
 // usunZRoutera zwalnia pamięć routera z pliku, który nie jest już potrzebny
@@ -1734,15 +1807,21 @@ func (s *sesja) koniecSD(stan, kom string) {
 		return
 	}
 	s.publikuj()
+	klucz := strings.ToUpper(s.sd.nazwa)
+	defer func() { s.koniecPodgladu(klucz) }()
 	s.sd = nil
 	s.d.zm(func(st *Stan) {
 		st.SDDrukuje = false
 		if st.Druk != nil && st.Druk.Zrodlo == "sd" {
+			if st.Druk.SDNazwa != "" {
+				klucz = st.Druk.SDNazwa
+			}
 			st.Druk.Stan = stan
 			st.Druk.Komunikat = kom
 			if stan == DrukKoniec {
 				st.Druk.Procent = 100
 				st.Druk.PozostaloMin = 0
+				st.Druk.Bajt = st.Druk.Bajty
 			}
 		}
 	})
@@ -1795,6 +1874,7 @@ func (s *sesja) wykonaj(k komenda) error {
 		}
 		s.reczne = append(s.reczne, "M30 "+k.arg, poleceniaListy)
 		s.d.mag.ZapomnijKarte(k.arg)
+		s.d.kopie.Usun(k.arg)
 		s.pompa()
 		return nil
 	case "sd-lista":

@@ -43,6 +43,11 @@ type StanDruku struct {
 	PauzaDrukarki bool    `json:"pauza_drukarki"` // drukarka sama wstrzymała (np. zmiana filamentu)
 	Ponowienia    int     `json:"ponowienia"`
 	Komunikat     string  `json:"komunikat"`
+	// 1.3, do podglądu G-code: nazwa 8.3 (z karty; przy druku przez USB klucz kopii, jeśli jest) i pozycja w pliku
+	// (z karty: M27 „SD printing byte X/Y”; przez USB: wysłane bajty w postaci pliku na karcie). Brak = nieznane.
+	SDNazwa string `json:"sd_nazwa,omitempty"`
+	Bajt    *int64 `json:"bajt,omitempty"`
+	Bajty   *int64 `json:"bajty,omitempty"`
 }
 
 type StanZapisu struct {
@@ -70,6 +75,7 @@ type PlikSD struct {
 	Kiedy   int64  `json:"kiedy,omitempty"`    // kiedy ten program skopiował go na kartę (unix s)
 	Dluga   string `json:"dluga,omitempty"`    // długa nazwa z karty (M20 L), gdy inna niż 8.3
 	DataFat string `json:"data_fat,omitempty"` // data pliku na karcie (M20 T, czas lokalny „RRRR-MM-DD GG:MM”), gdy wiarygodna
+	Kopia   bool   `json:"kopia"`              // 1.3: router ma kopię tego pliku (ta sama długość) — GET /api/kopia
 }
 
 type Temperatury struct {
@@ -112,9 +118,10 @@ type komenda struct {
 }
 
 type Drukarka struct {
-	cfg *Konfig
-	mag *Magazyn
-	kom chan komenda
+	cfg   *Konfig
+	mag   *Magazyn
+	kopie *Kopie
+	kom   chan komenda
 
 	mu   sync.Mutex
 	st   Stan
@@ -170,6 +177,27 @@ func (d *Drukarka) konsola(l string) {
 		d.kons = append(d.kons[:0], d.kons[len(d.kons)-120:]...)
 	}
 	d.mu.Unlock()
+}
+
+func drukAktywny(d *StanDruku) bool {
+	return d != nil && (d.Stan == DrukDrukuje || d.Stan == DrukPauza || d.Stan == DrukAnulowanie)
+}
+
+// drukowanaKopia — nazwa 8.3 pliku, który się drukuje (jego kopii nie wolno usunąć).
+func (d *Drukarka) drukowanaKopia() string {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if drukAktywny(d.st.Druk) {
+		return d.st.Druk.SDNazwa
+	}
+	return ""
+}
+
+// pracujePortem — trwa zapis na kartę albo druk przez USB: praca w tle (kopie) ustępuje.
+func (d *Drukarka) pracujePortem() bool {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return (d.st.Zapis != nil && d.st.Zapis.Stan == "zapis") || (drukAktywny(d.st.Druk) && d.st.Druk.Zrodlo == "usb")
 }
 
 // Migawka — kopia stanu do JSON.

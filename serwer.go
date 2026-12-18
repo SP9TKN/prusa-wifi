@@ -1,6 +1,7 @@
 package main
 
 import (
+	"compress/gzip"
 	"encoding/json"
 	"io"
 	"log"
@@ -8,6 +9,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"time"
 )
 
 type Serwer struct {
@@ -33,6 +35,7 @@ func nowySerwer(cfg *Konfig, d *Drukarka, mag *Magazyn) *Serwer {
 	s.mux.HandleFunc("POST /api/ustawienia", s.ustawienia)
 	s.mux.HandleFunc("GET /api/watki", s.watki)
 	s.mux.HandleFunc("GET /api/historia", s.historia)
+	s.mux.HandleFunc("GET /api/kopia", s.kopia) // 1.3: treść pliku z karty (do podglądu G-code)
 	return s
 }
 
@@ -222,19 +225,95 @@ func (s *Serwer) historia(w http.ResponseWriter, r *http.Request) {
 
 func (s *Serwer) stan(w http.ResponseWriter, r *http.Request) {
 	st, kons := s.d.Migawka()
+	for i := range st.SDPliki { // Migawka dała własną kopię listy
+		st.SDPliki[i].Kopia = s.d.kopie.Jest(st.SDPliki[i].Nazwa, st.SDPliki[i].Rozmiar)
+	}
+	kopieGz, kopieIle := s.d.kopie.Razem()
 	odp := map[string]any{
 		"stan":  st,
 		"pliki": s.mag.Lista(),
 		"pamiec": map[string]any{
-			"wolny_ram": wolnyRAM(),
-			"pliki_gz":  s.mag.RazemGz(),
-			"limit":     int64(s.cfg.LimitPlikowMB) << 20,
+			"wolny_ram":   wolnyRAM(),
+			"pliki_gz":    s.mag.RazemGz(),
+			"limit":       int64(s.cfg.LimitPlikowMB) << 20,
+			"kopie_gz":    kopieGz,
+			"kopie_limit": s.d.kopie.Limit(),
+			"kopie_ile":   kopieIle,
 		},
 	}
 	if r.URL.Query().Get("konsola") != "0" {
 		odp["konsola"] = kons
 	}
 	piszJSON(w, 200, odp)
+}
+
+// kopia — GET /api/kopia?nazwa=NAZWA.GCO: kopia pliku z karty, bajt w bajt jak na karcie. Klient, który przyjmuje
+// gzip, dostaje plik tak, jak leży w routerze; reszta — rozpakowany w locie, kawałkami (bez wczytywania do RAM).
+func (s *Serwer) kopia(w http.ResponseWriter, r *http.Request) {
+	f, m, err := s.d.kopie.Otworz(r.URL.Query().Get("nazwa"))
+	if err != nil {
+		piszJSON(w, http.StatusNotFound, map[string]any{"blad": "brak kopii"})
+		return
+	}
+	defer f.Close()
+	h := w.Header()
+	h.Set("Content-Type", "text/plain; charset=utf-8")
+	h.Set("Cache-Control", "no-cache")
+	h.Set("Vary", "Accept-Encoding")
+	h.Set("X-Kopia-Rozmiar", strconv.FormatInt(m.Rozmiar, 10))
+	h.Set("X-Kopia-Kiedy", strconv.FormatInt(m.Kiedy, 10))
+	if przyjmujeGzip(r.Header.Get("Accept-Encoding")) {
+		h.Set("Content-Encoding", "gzip")
+		h.Set("Content-Length", strconv.FormatInt(m.Gz, 10))
+		if r.Method != http.MethodHead {
+			io.Copy(w, f)
+		}
+		return
+	}
+	gr, err := gzip.NewReader(f)
+	if err != nil {
+		blad(w, 500, "uszkodzona kopia")
+		return
+	}
+	defer gr.Close()
+	h.Set("Content-Length", strconv.FormatInt(m.Rozmiar, 10))
+	if r.Method == http.MethodHead {
+		return
+	}
+	buf := make([]byte, 32<<10)
+	for {
+		n, rerr := gr.Read(buf)
+		if n > 0 {
+			if _, err := w.Write(buf[:n]); err != nil {
+				return
+			}
+			if s.d.pracujePortem() {
+				time.Sleep(5 * time.Millisecond) // zapis na kartę i druk przez USB mają pierwszeństwo
+			}
+		}
+		if rerr != nil {
+			return
+		}
+	}
+}
+
+// przyjmujeGzip — nagłówek Accept-Encoding zawiera gzip (i nie z q=0).
+func przyjmujeGzip(ae string) bool {
+	for _, c := range strings.Split(ae, ",") {
+		f := strings.Split(c, ";")
+		if !strings.EqualFold(strings.TrimSpace(f[0]), "gzip") {
+			continue
+		}
+		for _, p := range f[1:] {
+			if v, ok := strings.CutPrefix(strings.TrimSpace(p), "q="); ok {
+				if q, err := strconv.ParseFloat(v, 64); err == nil && q == 0 {
+					return false
+				}
+			}
+		}
+		return true
+	}
+	return false
 }
 
 type zadanieAkcji struct {

@@ -8,10 +8,11 @@ import (
 	"flag"
 	"log"
 	"net/http"
+	"path/filepath"
 	"time"
 )
 
-const Wersja = "1.2.1"
+const Wersja = "1.3"
 
 //go:embed www/index.html
 var www embed.FS
@@ -45,7 +46,14 @@ func main() {
 	if err != nil {
 		log.Fatalf("katalog %s: %v", cfg.Katalog, err)
 	}
+	kopie, err := nowaKopie(filepath.Join(cfg.Katalog, "kopie"), cfg.LimitKopii(), int64(cfg.MinWolnyRamMB)<<20)
+	if err != nil {
+		log.Fatalf("katalog kopii: %v", err)
+	}
+	mag.kopie = kopie
 	d := nowaDrukarka(cfg, mag)
+	d.kopie = kopie
+	kopie.Uruchom(d.drukowanaKopia, d.pracujePortem, func(t string) { d.konsola("! " + t) })
 	go d.Uruchom()
 	go d.Watchdog()
 	srv := &http.Server{

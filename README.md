@@ -38,6 +38,9 @@ short time left.</sub></p>
 - **Connects by itself after the router starts**, if you allow it, once the printer's reset on connect is off (see
   [Reset on connect](#reset-on-connect)).
 - **Temperature history** for 24 hours (a sample every 5 s) at `/api/historia`, for your own charts.
+- **A copy of the printed file for a G-code preview** (new in 1.3): the router keeps the file exactly as it is on the
+  card and tells where the printer is in it, so another program can draw the model and the part already printed. See
+  [Preview copy](#preview-copy-for-a-g-code-viewer).
 
 <p align="center">
   <img src="docs/images/web-sd-copy.png" width="600" alt="Copying lamp_shade_0.2mm_PLA_MK3S_6h40m.gcode to the card as LAMPSH01.GCO in fast mode: 38 %, 8.3 kB/s, 19 s left">
@@ -76,11 +79,11 @@ flowchart LR
 
    | `DISTRIB_ARCH` starts with | File | Typical routers |
    |---|---|---|
-   | `mipsel_` | `prusa-wifi-1.2.1-linux-mipsle-softfloat` | MediaTek MT7621, MT76x8 (ramips) — **tested** |
-   | `mips_` | `prusa-wifi-1.2.1-linux-mips-softfloat` | Atheros, Qualcomm (ath79) |
-   | `arm_cortex-a7`, `arm_cortex-a9`, … | `prusa-wifi-1.2.1-linux-armv7` | IPQ40xx, mvebu |
-   | `aarch64_` | `prusa-wifi-1.2.1-linux-arm64` | MediaTek Filogic, 64-bit Raspberry Pi |
-   | `x86_64` | `prusa-wifi-1.2.1-linux-amd64` | x86 computers |
+   | `mipsel_` | `prusa-wifi-1.3-linux-mipsle-softfloat` | MediaTek MT7621, MT76x8 (ramips) — **tested** |
+   | `mips_` | `prusa-wifi-1.3-linux-mips-softfloat` | Atheros, Qualcomm (ath79) |
+   | `arm_cortex-a7`, `arm_cortex-a9`, … | `prusa-wifi-1.3-linux-armv7` | IPQ40xx, mvebu |
+   | `aarch64_` | `prusa-wifi-1.3-linux-arm64` | MediaTek Filogic, 64-bit Raspberry Pi |
+   | `x86_64` | `prusa-wifi-1.3-linux-amd64` | x86 computers |
 
    Only the `mipsle` build has run on real hardware. The others are built the same way, but untested.
 
@@ -90,7 +93,7 @@ flowchart LR
 3. Copy the files from your computer (`ROUTER` is the router's address):
 
    ```sh
-   scp -O prusa-wifi-1.2.1-linux-mipsle-softfloat root@ROUTER:/usr/bin/prusa-wifi
+   scp -O prusa-wifi-1.3-linux-mipsle-softfloat root@ROUTER:/usr/bin/prusa-wifi
    scp -O openwrt/prusa-wifi.init root@ROUTER:/etc/init.d/prusa-wifi
    scp -O openwrt/prusa-wifi.json root@ROUTER:/etc/prusa-wifi.json
    ```
@@ -122,7 +125,7 @@ The init script sets `GOMEMLIMIT=24MiB GOGC=50`, so the Go runtime gives memory 
 
 Add a physical printer (the cog icon next to the printer selection), choose the host type **OctoPrint**, enter
 `ROUTER:8080` as the address and leave the API key empty (or enter `klucz_api` from the configuration). *Test* should
-say that the connection works; `http://ROUTER:8080/api/version` shows `OctoPrint 1.10.0 (prusa-wifi 1.2.1)`.
+say that the connection works; `http://ROUTER:8080/api/version` shows `OctoPrint 1.10.0 (prusa-wifi 1.3)`.
 
 What *Upload and Print* does is set on the web page (*Ustawienia*): print over USB from the router, or copy to the SD
 card and print from the card.
@@ -153,6 +156,7 @@ can set `auto_laczenie` to `true`. Before you update the printer's firmware over
 | `po_otwarciu_ms` | `2500` | wait after opening the port, while the printer starts |
 | `plik_karty` | in `katalog` | index of the files copied to the card (long names); keep it on flash, e.g. `/etc/prusa-wifi-karta.idx` |
 | `szybki_zapis` | `true` | fast copy to the card; `false` copies one line at a time |
+| `limit_kopii_mb` | `8` | largest [preview copy](#preview-copy-for-a-g-code-viewer), gzipped; `0` turns the copies off |
 
 Command-line options override the file: `-konfig PATH` (default `/etc/prusa-wifi.json`), `-port`, `-sluchaj`,
 `-katalog` and `-cisza`.
@@ -215,6 +219,32 @@ So prusa-wifi:
 On a MK3S+ this gives 7.8 kB/s instead of 3.7 kB/s. The tests run the same copy through a model of the firmware's
 serial port with random byte errors, and check that a wrong file is never reported as good.
 
+### Preview copy for a G-code viewer
+
+The printer cannot send a file from its card back over USB, so a G-code viewer elsewhere on the network has nothing to
+show. Since 1.3 the router keeps a copy of the file it writes to the card, byte for byte as it is on the card:
+commands without comments, trimmed, each line ending in CR LF, without lines containing `M28` or `M29` (the printer
+would end the file on them). The byte position the printer reports while printing from the card (`M27`, *SD printing
+byte X/Y*) therefore points to the same place in the copy. The copy is gzipped in RAM (`<katalog>/kopie`); a typical
+2-hour print takes about 0.8 MB.
+
+The copy is meant for watching the current print, so the router keeps one: of the file sent last (and of the file being
+printed, if that is another one). It is removed when its print ends (finished, cancelled or failed), when the next file
+is sent to the card, when the file is deleted from the card, and when the printer is switched off or restarts. A file
+that is already on the card and is sent again from PrusaSlicer gets a new copy without being written to the card
+again. A file whose copy would be larger than `limit_kopii_mb` gets none, and the copy to the card goes ahead anyway. Uploads come first:
+if the router runs short of RAM for an upload, the copy goes.
+
+- `GET /api/kopia?nazwa=NAME.GCO` returns the copy (`text/plain`; with `Accept-Encoding: gzip` the stored gzip as is,
+  otherwise unpacked while it is sent). The headers `X-Kopia-Rozmiar` and `X-Kopia-Kiedy` give the size on the card and
+  the time the file was copied (Unix seconds). Without a copy: `404 {"blad": "brak kopii"}`. The name is not
+  case-sensitive. While a copy to the card or a print over USB is running, the download is slowed down so that it does
+  not get in their way.
+- `GET /api/stan` has the fields `stan.sd_pliki[].kopia` (the router has a copy of this file with the same size),
+  `stan.druk.sd_nazwa` (the 8.3 name of the printed file), `stan.druk.bajt` and `stan.druk.bajty` (position and size:
+  from `M27` when printing from the card, bytes sent when printing over USB), and `pamiec.kopie_gz`,
+  `pamiec.kopie_limit`, `pamiec.kopie_ile`.
+
 ### Time
 
 Go programs on OpenWrt have no time zone database, so the console shows Polish time (CET/CEST, with the EU summer time
@@ -236,8 +266,8 @@ works only on Linux; on other systems the program can talk to the simulator over
 
 - `go test ./...` runs the unit tests.
 - `python testy/test_calosc.py` runs the whole program against the printer simulator `testy/sym_drukarka.py`: uploads,
-  printing over USB and from the card, pauses, printer restarts, actions from the printer's knob, and copies to the card
-  through a model of the firmware's serial port with transmission errors. It is written for Windows and starts
+  printing over USB and from the card, pauses, printer restarts, actions from the printer's knob, copies to the card
+  through a model of the firmware's serial port with transmission errors, and the preview copies. It is written for Windows and starts
   `prusa-wifi.exe` from the repository root, so build that first with `go build -o prusa-wifi.exe .`.
 
 ## Security
